@@ -4,6 +4,9 @@
 使い方(app.py と同じフォルダで実行する):
   python dummy.py
 
+  - この python にアプリのパッケージ(Flask など)が入っていないとき(ターミナルの python と、flask・pip の
+    Python が別のとき)は、flask・pip と同じ Python を探して、その Python で実行し直す
+
   - 環境の名前は「ダミー環境」(同じ名前の環境があれば「ダミー環境2」「ダミー環境3」…)
   - メインの環境のマネージャー(admin を除く)を、この環境のマネージャーとしても登録する。登録された人は、
     ログインの後の環境を選ぶ画面から入れる(admin はシステム管理の「環境」で「開く」)
@@ -33,6 +36,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from datetime import datetime, time, timedelta
 
@@ -733,16 +737,110 @@ def _fill(appmod, today, managers, manager_names):
             "inactive": len(INACTIVE_MEMBERS)}
 
 
+# ---- アプリと同じ Python で動かす -----------------------------------------------------------------
+# app.py が使うパッケージ(import の名前。requirements.txt と同じ)
+REQUIRED_MODULES = ("flask", "flask_sqlalchemy", "flask_login", "sqlalchemy", "openpyxl", "docx")
+
+
+def _missing_modules():
+    """この Python で読み込めない、アプリに必要なパッケージの名前。"""
+    missing = []
+    for name in REQUIRED_MODULES:
+        try:
+            __import__(name)
+        except ImportError:
+            missing.append(name)
+    return missing
+
+
+def _shebang_python(path):
+    """スクリプトの1行目(#!…)が指す Python。1行目が #! でなければ None。"""
+    try:
+        with open(path, "rb") as fh:
+            first = fh.readline(4096)
+            second = fh.readline(4096)
+    except OSError:
+        return None
+    if not first.startswith(b"#!"):
+        return None
+    words = first[2:].decode("utf-8", "replace").strip().split()
+    if not words:
+        return None
+    if os.path.basename(words[0]) == "env":   # #!/usr/bin/env python3
+        names = [w for w in words[1:] if not w.startswith("-")]
+        return shutil.which(names[0]) if names else None
+    if os.path.basename(words[0]) == "sh":
+        # Python のパスが長いときに pip が作る形(2行目が  '''exec' "/…/python" "$0" "$@"  )
+        found = re.match(r"""\s*'''exec'\s+"?([^"\s]+)""", second.decode("utf-8", "replace"))
+        return found.group(1) if found else None
+    return words[0]
+
+
+def _app_python_candidates():
+    """アプリの起動に使う flask コマンドと pip が属している Python の候補(この Python を除く。順に)。"""
+    found = []
+    for command in ("flask", "pip", "pip3"):
+        path = shutil.which(command)
+        if not path:
+            continue
+        found.append(_shebang_python(path))             # Linux・macOS: 1行目の #!/…/python
+        folder = os.path.dirname(path)
+        found += [os.path.join(folder, "python3"), os.path.join(folder, "python"),
+                  os.path.join(folder, "python.exe"),
+                  os.path.join(os.path.dirname(folder), "python.exe")]   # Windows: Scripts の1つ上
+    seen = {os.path.normcase(os.path.realpath(sys.executable))}
+    result = []
+    for path in found:
+        if not path or not os.path.basename(path).lower().startswith("python") or not os.path.isfile(path):
+            continue
+        key = os.path.normcase(os.path.realpath(path))
+        if key not in seen:
+            seen.add(key)
+            result.append(path)
+    return result
+
+
+def _find_app_python():
+    """アプリに必要なパッケージがすべて入っている、flask・pip と同じ Python。見つからなければ None。"""
+    probe = "import " + ", ".join(REQUIRED_MODULES)
+    for path in _app_python_candidates():
+        try:
+            done = subprocess.run([path, "-c", probe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if done.returncode == 0:
+            return path
+    return None
+
+
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
-    args = _parse_args(sys.argv[1:] if argv is None else argv)
+    raw_args = sys.argv[1:] if argv is None else list(argv)
+    args = _parse_args(raw_args)
     os.chdir(HERE)
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
     if not os.path.isfile(os.path.join(HERE, "app.py")):
         _say("app.py が見つかりません。dummy.py は app.py と同じフォルダに置いて実行してください。")
         return 1
+    # この python にアプリのパッケージが無い(ターミナルの python と、flask・pip の Python が別のとき)は、
+    # flask・pip と同じ Python を探して、その Python で実行し直す
+    missing = _missing_modules()
+    if missing:
+        other = _find_app_python()
+        if other is None:
+            _say("この python（{}）には、アプリに必要なパッケージ（{}）が入っていません。".format(
+                sys.executable, "・".join(missing)))
+            _say("アプリを起動するとき（flask --app app run）と同じ Python で実行してください"
+                 "（例: flask コマンドと同じフォルダの python で「python dummy.py」）。"
+                 "この python に入れるときは「python -m pip install -r requirements.txt」です。")
+            return 1
+        _say("この python（{}）には、アプリに必要なパッケージ（{}）が入っていないため、"
+             "flask・pip と同じ Python（{}）で実行し直します。".format(sys.executable, "・".join(missing), other))
+        flags = ["-X", "utf8"] if sys.flags.utf8_mode else []
+        return subprocess.call([other] + flags + [os.path.abspath(__file__)] + raw_args)
     import app as appmod  # noqa: E402  (同じフォルダの app.py)
 
     main_app = appmod.create_app()
