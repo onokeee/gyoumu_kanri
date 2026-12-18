@@ -5168,7 +5168,7 @@ def _render_task_form(task, users, form, selected, version=None, skills=None):
         # 「育成を考慮」のスイッチ(入力を残して表示し直したときは、そのときの選択)
         growth = form is not None and form.get("recommend_growth") == "1"
         rec = recommend_assignees(skills, start, due, task.id if task is not None else None, scale=scale,
-                                  growth=growth)
+                                  growth=growth, chosen=selected)
         # 規模が期間の出勤日数を超えるときの案内(15-2。担当者は今選んでいる人。完了にしたタスクは確かめない)
         status = form.get("status") if form is not None else (task.status if task is not None else None)
         if status != STATUS_DONE:
@@ -5265,7 +5265,7 @@ def _task_for_update(task_id):
         lock_for_write()
     task = get_or_404(Task, task_id)
     if posted and not row_key_matches(task, request.form.get("row")):
-        return task, flash_redirect(_STALE_TASK, "warning", url_for("tasks.list_tasks"))
+        return task, flash_redirect(_STALE_TASK, "warning", task_list_url())
     return task, None
 
 def _back_to_referrer(default):
@@ -5470,6 +5470,30 @@ def task_shift_choices(selected_ids=()):
         return []
     return sorted(WorkShift.query.filter(WorkShift.id.in_(list(ids))).all(), key=lambda s: (s.sort_order, s.name))
 
+# 一覧の絞り込みの条件(キーワード・「完了」を除く・ステータス・チーム・勤務・担当者)を覚えておき、詳細・計画の編集の
+# 「タスク一覧」・登録のキャンセル・削除の後などで、その条件の一覧に戻す(条件をクリアしないように)。
+# セッション(クッキー)に入れる。環境ごとにクッキーが別のため、ほかの環境の条件とは混ざらない。
+# 上のナビの「タスク」は今までどおり条件なしの一覧(自分で開き直したいとき用)
+TASK_LIST_ARGS_KEY = "task_list_args"
+TASK_LIST_ARGS_MAX = 1500   # 覚える条件の長さ(URL の文字数)の上限。超えたら覚えない(クッキーの大きさのため)
+
+def remember_task_list_args():
+    """今の一覧の条件を覚える(条件なしで開いたときは忘れる)。"""
+    args = urlencode([(key, value) for key, value in request.args.items(multi=True) if key != GUARDED_GET_TOKEN])
+    if len(args) > TASK_LIST_ARGS_MAX:
+        args = ""
+    if args:
+        if session.get(TASK_LIST_ARGS_KEY) != args:
+            session[TASK_LIST_ARGS_KEY] = args
+    else:
+        session.pop(TASK_LIST_ARGS_KEY, None)
+
+def task_list_url():
+    """最後に開いたときの条件のタスク一覧の URL(画面の「タスク一覧」・削除の後などの戻る先)。"""
+    args = session.get(TASK_LIST_ARGS_KEY)
+    base = url_for("tasks.list_tasks")
+    return base + "?" + args if isinstance(args, str) and args else base
+
 @tasks_bp.route("/")
 @login_required
 def list_tasks():
@@ -5482,6 +5506,7 @@ def list_tasks():
     # ときも条件ありになる。ほかの画面からの status=完了 などのリンクはそのまま)
     hide_done = request.args.get("hide_done") == "1" if request.args else True
     keyword = search_keyword()
+    remember_task_list_args()   # 詳細などから同じ条件の一覧に戻れるように
     shown_keys = task_column_keys()
     columns = [key for key in task_columns_for(current_user) if key in shown_keys]
     # 担当者の選択肢: 有効なユーザーと、選択中の無効化したユーザー(マネージャーには未完了のタスクが残っている
@@ -5586,7 +5611,7 @@ def new_task():
     タスクと同じ commit で保存する(空でもよい)。誤りがあれば何も保存せず、入力を残して登録の画面を出し直す。
     """
     if not current_user.is_manager:
-        return flash_redirect("タスクを登録できるのはマネージャーのみです。", "danger", url_for("tasks.list_tasks"))
+        return flash_redirect("タスクを登録できるのはマネージャーのみです。", "danger", task_list_url())
 
     if request.method == "POST" and request.form.get("recommend") == "1":
         # 「推奨の担当者を表示」(JavaScript が無効なとき。15-2): 入力(計画の行も)を残したまま推奨を表示し直す(保存しない)
@@ -5826,7 +5851,7 @@ def update_status(task_id):
     task, response = _task_for_update(task_id)
     if response is not None:
         return response
-    back = _back_to_referrer(url_for("tasks.list_tasks"))
+    back = _back_to_referrer(task_list_url())
     if not _can_edit(task):
         return flash_redirect("このタスクを更新する権限がありません。", "danger", back)
 
@@ -5893,12 +5918,15 @@ def add_comment(task_id):
                         "状態を確かめて、もう一度記載してください。".format(task.status), "warning", 409)
         if new_status == STATUS_DONE and task.status != STATUS_DONE and not task.has_outcome_actual:
             return keep(_COMPLETE_NEEDS_OUTCOME + "(タスクの編集画面から入力できます。記載していません)", "warning", 400)
-    db.session.add(TaskComment(task_id=task_id, user_id=current_user.id, body=body))
+    comment = TaskComment(task_id=task_id, user_id=current_user.id, body=body)
+    db.session.add(comment)
     changed = with_status and new_status != task.status
     if changed:
         task.status = new_status
         _log_status(task, new_status)  # 変更日を履歴に記録(ガントの色分けに使用)
     commit_submitted("comment", back)
+    # 記載した後は、画面の一番上ではなく、記載した内容(その下に記載の欄)の位置を出す
+    back = url_for("tasks.detail", task_id=task_id, _anchor="c{}".format(comment.id))
     if changed:
         flash("進捗状況を記載し、状態を「{}」に変更しました。".format(new_status), "success")
         if new_status == STATUS_DONE:
@@ -5937,7 +5965,9 @@ def edit_comment(task_id, comment_id):
         return flash_redirect(COMMENT_VERSION.conflict_message(conflicts), "warning", back)
     comment.body = body
     db.session.commit()
-    return flash_redirect("進捗状況を更新しました。", "success", back)
+    # 変更した後も、画面の一番上ではなく、その記載の位置を出す
+    return flash_redirect("進捗状況を更新しました。", "success",
+                          url_for("tasks.detail", task_id=task_id, _anchor="c{}".format(comment.id)))
 
 @tasks_bp.route("/<int:task_id>/delete", methods=["POST"])
 @login_required
@@ -5945,15 +5975,15 @@ def delete_task(task_id):
     lock_for_write()  # 同時に押された削除(二度押し・2人)は、後の側を「既に削除」にする
     task = db.session.get(Task, task_id)
     if task is None:
-        return flash_redirect("このタスクは既に削除されています。", "info", url_for("tasks.list_tasks"))
+        return flash_redirect("このタスクは既に削除されています。", "info", task_list_url())
     if not row_key_matches(task, request.form.get("row")):
-        return flash_redirect(_STALE_TASK, "warning", url_for("tasks.list_tasks"))
+        return flash_redirect(_STALE_TASK, "warning", task_list_url())
     if not current_user.is_manager:
         return flash_redirect("タスクを削除できるのはマネージャーのみです。", "danger", url_for("tasks.detail", task_id=task_id))
 
     db.session.delete(task)
     db.session.commit()
-    return flash_redirect("タスクを削除しました。", "info", url_for("tasks.list_tasks"))
+    return flash_redirect("タスクを削除しました。", "info", task_list_url())
 
 # ==== 5-4. 定型・定期業務 =========================================================================
 # 権限:
@@ -18924,7 +18954,8 @@ def _new_app(env=None, shared_instance=None):
         # feature_enabled / has_system_settings: この環境で使う機能(2-8)。ナビ・画面の欄の表示に使う
         return {"app_name": app.config.get("APP_NAME") or "WorkPallet", "submit_token": submit_token,
                 "env_nav": env_nav_context(), "admin_url": admin_nav_url(),
-                "feature_enabled": feature_enabled, "has_system_settings": has_system_settings}
+                "feature_enabled": feature_enabled, "has_system_settings": has_system_settings,
+                "task_list_url": task_list_url}   # タスク一覧(最後に開いた条件。15 章)
 
     # 送信された入力が大きすぎる(フォームが MAX_FORM_MEMORY_SIZE を超えた)ときは、英語の既定の画面ではなく
     # 上限と対処を日本語で案内する(日本語は URL エンコードで1文字9バイトになるため、1つの欄が約5万字で超える)
@@ -19678,7 +19709,8 @@ def apply_task_skills(task, chosen):
 #   ・必要スキルの到達度(スキルマップの到達度。未評価は Lv0)をすべて満たす人を推奨にする(必要スキルが無ければ全員)
 #   ・負荷: 今の負荷(月の目安工数。マネージャーダッシュボードの「ヒト別 負荷・案件状況」と同じ計算〔_build_workload〕。
 #     未完了のタスクの規模を期間で月あたりにならしたもの〔複数担当は等分〕＋定型業務の月の工数。編集中のタスクは除く)と、
-#     このタスクを1人で担当したときの負荷(＋このタスクの規模を期間で月あたりにならしたもの〔scale_monthly_hours〕)を出す。
+#     このタスクを担当した後の負荷(＋このタスクの規模を期間で月あたりにならしたもの〔scale_monthly_hours〕を、今選んでいる
+#     担当者〔有効な人〕とその人を合わせた人数で均等割りした分。登録した後のヒト別の負荷〔_build_workload〕と同じ)を出す。
 #     このタスクを足すとその人の月の出勤時間(余力の分母。5-7 の monthly_capacity。出勤表・年休を使わない環境は
 #     フルタイム _LOAD_FULL h/月)を超える人は推奨にしない(規模が無ければ今の負荷だけで比べる)
 #   ・並び: 推奨 → 休みが無い → 満たす必要スキルの数が多い → 不足の合計が小さい → 負荷が超えない
@@ -19734,12 +19766,13 @@ def _leave_label(leave, today):
     label = _date_label(leave.leave_date, today)
     return label if leave.leave_type == LEAVE_FULL else "{}（{}）".format(label, leave.leave_type)
 
-def recommend_assignees(levels, start, due, task_id=None, today=None, scale=None, growth=False):
+def recommend_assignees(levels, start, due, task_id=None, today=None, scale=None, growth=False, chosen=None):
     """必要スキル(levels: {スキルID: 到達度})・期間(開始日 start〜期限 due)・規模(scale。TASK_SCALE_KEYS)から、
     担当者の推奨の表の材料を作る。
 
     task_id は編集中のタスク(担当中のタスクの数・今の負荷に数えない)。growth は「育成を考慮」(スキル管理を使う環境
-    だけ)。戻り値は tasks/_recommend.html の rec。
+    だけ)。chosen は今選んでいる担当者のユーザーID(「担当した後」は、その人たちと一緒に担当したときの値。無効化した
+    人は数えない)。戻り値は tasks/_recommend.html の rec。
     """
     today = today or date.today()
     # スキル管理・出勤表・年休を使わない環境(2-8)は、必要スキル・年休・勤務表の休みと出勤日数を見ない
@@ -19751,6 +19784,10 @@ def recommend_assignees(levels, start, due, task_id=None, today=None, scale=None
     dates_reversed = bool(start and due and start > due)
     scale = scale if scale in TASK_SCALE_KEYS else None
     task_h = round(scale_monthly_hours(scale, start, due), 1)   # このタスクの月あたりの目安工数(1人で担当したとき)
+    # 今選んでいる担当者(有効な人。マネージャーも含む)。担当した後の負荷は、その人たちと行の人で均等割り
+    chosen_ids = set(to_ints(list(chosen or ())))
+    if chosen_ids:
+        chosen_ids = {u.id for u in User.query.filter(User.id.in_(list(chosen_ids))).all() if u.is_active}
     skills = {s.id: s for s in Skill.query.filter(Skill.id.in_(list(levels))).all()} if levels else {}
     reqs = sorted(((skills[sid], level) for sid, level in levels.items() if sid in skills and skills[sid].is_active),
                   key=lambda pair: task_skill_sort_key(pair[0]))
@@ -19830,7 +19867,9 @@ def recommend_assignees(levels, start, due, task_id=None, today=None, scale=None
         load_h = workload[user.id]["total_h"] if user.id in workload else 0.0
         # 月の出勤時間(余力の分母。マネージャーダッシュボードと同じ)
         capacity_h = workload[user.id]["capacity_h"] if user.id in workload else float(_LOAD_FULL)
-        after_h = round(load_h + task_h, 1)
+        people = len(chosen_ids | {user.id})   # この人も担当にしたときの担当者の数(均等割り。登録した後と同じ)
+        share_h = round(task_h / people, 1)
+        after_h = round(load_h + task_h / people, 1)
         overload = after_h > capacity_h
         # 育成の候補(育成を考慮): 届かない必要スキルが、どれも少しの差(GROWTH_STRETCH。AI が挙げたスキルは
         # GROWTH_STRETCH_AI)まで
@@ -19850,6 +19889,7 @@ def recommend_assignees(levels, start, due, task_id=None, today=None, scale=None
             "after_h": _fmt_num(after_h), "after_level": _load_level(after_h, capacity_h),
             "capacity_h": _fmt_num(capacity_h),
             "spare_h": _fmt_num(round(abs(capacity_h - after_h), 1)), "overload": overload, "after_value": after_h,
+            "people": people, "share_h": _fmt_num(share_h),   # 担当者の数とこのタスクの1人あたりの負荷(均等割り)
             "recommended": met == len(reqs) and not rest and not no_workday and not overload,
             # 育成を考慮: 育成の候補・AI の「次に伸ばすこと」に挙がった必要スキル・届かない差が大きい・指導役の候補
             "growth": growth and stretch and not rest and not no_workday and not overload,
@@ -19866,10 +19906,8 @@ def recommend_assignees(levels, start, due, task_id=None, today=None, scale=None
         rows.sort(key=lambda r: (not r["recommended"], r["has_leave"] or r["no_workday"], -r["met"], r["short"],
                                  r["overload"], r["after_value"], r["open_tasks"], -r["workday_count"], -r["total"],
                                  r["user"].display_name or ""))
-    holders = {}
-    if growth:
-        for skill, need in reqs:
-            holders[skill.id] = sum(1 for uid in user_ids if have.get((uid, skill.id), 0) >= need)
+    # 必要スキルごとの満たす人の数(表の上に出す。「育成を考慮」のオン・オフで表の上の説明の長さを変えないため、どちらでも)
+    holders = {skill.id: sum(1 for uid in user_ids if have.get((uid, skill.id), 0) >= need) for skill, need in reqs}
     return {
         "has_input": bool(reqs) or period is not None or bool(ignored) or dates_reversed or scale is not None,
         "period": period,
@@ -21107,12 +21145,14 @@ def build_mail_task_draft(mail, use_ai):
 @login_required
 def task_recommend():
     """担当者の推奨の表(必要スキル req_skill_<ID>・開始日 start_date・期限 due_date・規模 scale・編集中のタスク task・
-    育成を考慮 growth=1)。"""
+    育成を考慮 growth=1・今選んでいる担当者 assignee_ids〔「担当した後」を人数で均等割り〕)。"""
     if not current_user.is_manager:
         return jsonify(ok=False, message="担当者の推奨を表示できるのはマネージャーのみです。"), 403
+    chosen, _stale = users_from_form_keys(request.args.getlist("assignee_ids"), get_active_users())
     rec = recommend_assignees(task_skills_from_form(request.args), parse_date(request.args.get("start_date")),
                               parse_date(request.args.get("due_date")), to_int(request.args.get("task")),
-                              scale=request.args.get("scale"), growth=request.args.get("growth") == "1")
+                              scale=request.args.get("scale"), growth=request.args.get("growth") == "1",
+                              chosen=[u.id for u in chosen])
     return jsonify(ok=True, html=render_template("tasks/_recommend.html", rec=rec))
 
 @tasks_bp.route("/capacity", endpoint="capacity")

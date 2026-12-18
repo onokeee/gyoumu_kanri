@@ -1043,7 +1043,7 @@
 {% block content %}
 <nav aria-label="breadcrumb">
   <ol class="breadcrumb">
-    <li class="breadcrumb-item"><a href="{{ url_for('tasks.list_tasks') }}">タスク一覧</a></li>
+    <li class="breadcrumb-item"><a href="{{ task_list_url() }}">タスク一覧</a></li>
     <li class="breadcrumb-item active">詳細</li>
   </ol>
 </nav>
@@ -1229,7 +1229,7 @@
     {% for c in task.comments %}
     {# 記載内容の変更は記載者本人・マネージャーのみ #}
     {% set editable = current_user.is_manager or c.user_id == current_user.id %}
-    <div class="mb-2">
+    <div class="mb-2 task-comment" id="c{{ c.id }}">
       <div class="d-flex align-items-center gap-2">
         <span class="fw-medium">{{ c.user.display_name }}</span>
         <span class="text-muted small">{{ c.created_at.strftime('%Y/%m/%d %H:%M') }}</span>
@@ -1265,7 +1265,7 @@
 
     {% if can_edit %}
     {# 進捗状況の記載と状態(必須。選ばないと記載できない。今の状態のままなら「今の状態」を選ぶ) #}
-    <form method="post" action="{{ url_for('tasks.add_comment', task_id=task.id) }}">
+    <form method="post" action="{{ url_for('tasks.add_comment', task_id=task.id) }}" id="comment-form">
       <input type="hidden" name="row" value="{{ task.row_key }}">
       <input type="hidden" name="once" value="{{ submit_token() }}">
       <input type="hidden" name="from" value="{{ task.status }}">{# 画面を開いたときの状態(ほかの操作の変更を上書きしない) #}
@@ -1581,7 +1581,7 @@
 
       <div class="d-flex gap-2">
         <button type="submit" class="btn btn-primary"><i class="bi bi-check-lg"></i> {{ '更新' if editing else '登録' }}</button>
-        <a href="{{ url_for('tasks.detail', task_id=task.id) if editing else url_for('tasks.list_tasks') }}"
+        <a href="{{ url_for('tasks.detail', task_id=task.id) if editing else task_list_url() }}"
            class="btn btn-outline-secondary">キャンセル</a>
       </div>
     </form>
@@ -1609,17 +1609,26 @@
 {% else %}
 <div class="small mb-1">
   {% if rec.period %}期間: {{ rec.period_label }}{% elif rec.dates_reversed %}<span class="text-danger">開始日が期限より後のため、休みは確かめていません。</span>{% else %}<span class="text-muted">開始日・期限が無いため、休みは確かめていません。</span>{% endif %}
-  {%- if rec.requirements %} ／ 必要スキル: {% for r in rec.requirements %}{{ r.skill.name }}（Lv{{ r.need }}{% if rec.growth %}・満たす人 {{ r.holders }}名{% endif %}）{% if not loop.last %}、{% endif %}{% endfor %}{% endif %}
+  {%- if rec.requirements %} ／ 必要スキル: {% for r in rec.requirements %}{{ r.skill.name }}（Lv{{ r.need }}・満たす人 {{ r.holders }}名）{% if not loop.last %}、{% endif %}{% endfor %}{% endif %}
   ／ {% if rec.scale_label %}規模: {{ rec.scale_label }}（このタスクの負荷 約{{ rec.task_h }}h/月）{% else %}<span class="text-muted">規模が未設定のため、このタスクの負荷は足していません</span>{% endif %}
-  ／ 推奨 {{ rec.recommended }}名{% if rec.growth %}・育成の候補 {{ rec.growth_count }}名{% endif %}
-  <i class="bi bi-info-circle text-muted" title="推奨: {% if rec.use_leaves %}期間中に休みが無く出勤日があり、{% endif %}{% if rec.use_skills %}必要スキルを満たし、{% endif %}担当しても負荷がその人の月の出勤時間以下の人（{{ 'スキル管理の対象のメンバー' if rec.use_skills else '有効なメンバー' }}）。負荷は未完了のタスク{% if rec.use_routine %}と定型業務{% endif %}の月の工数（このタスクを除く）。月の出勤時間は、{{ rec.capacity_basis }}。{% if rec.counts_workdays %}期間中の出勤時間は、勤務表の記号の出勤・退勤の時刻から（時刻の無い日は1日8時間）。{% endif %}"></i>
+  ／ 推奨 {{ rec.recommended }}名
+  <i class="bi bi-info-circle text-muted" title="推奨: {% if rec.use_leaves %}期間中に休みが無く出勤日があり、{% endif %}{% if rec.use_skills %}必要スキルを満たし、{% endif %}担当しても負荷がその人の月の出勤時間以下の人（{{ 'スキル管理の対象のメンバー' if rec.use_skills else '有効なメンバー' }}）。負荷は未完了のタスク{% if rec.use_routine %}と定型業務{% endif %}の月の工数（このタスクを除く）。担当した後は、今選んでいる担当者と一緒に担当したときの値（このタスクの負荷を担当者の人数で均等割り。登録した後の負荷と同じ）。月の出勤時間は、{{ rec.capacity_basis }}。{% if rec.counts_workdays %}期間中の出勤時間は、勤務表の記号の出勤・退勤の時刻から（時刻の無い日は1日8時間）。{% endif %}"></i>
 </div>
-{%- if rec.growth %}
-<div class="small mb-1 text-muted"><i class="bi bi-mortarboard"></i> 育成を考慮:
-  {% if not rec.requirements %}必要スキルを選ぶと、育成の候補（必要スキルに少し届かない人）を先に出します。
-  {%- elif rec.ai_has_result %}スキルマップのAIの分析（{{ rec.ai_generated_at }}）の「次に伸ばすこと」に挙がったスキル（<i class="bi bi-stars text-warning"></i>）がある人を優先しています。
-  {%- else %}スキルマップのAIの分析の結果が無いため、到達度の差だけで選んでいます（スキルマップの「AIで分析」で「次に伸ばすこと」を作ると、それを優先します）。{% endif %}
-  <i class="bi bi-info-circle" title="育成の候補: 届かない必要スキルが、どれも必要レベルの1つ下まで（AIの「次に伸ばすこと」に挙がったスキルは2つ下まで）で、期間中に休みが無く出勤日があり、担当しても負荷が月の出勤時間以下の人。指導役の候補: 必要スキルを満たし期間中に休みが無い人から1人（届かないスキルで Lv3〔教えることができる〕の人を優先）。並び: 育成の候補 → 推奨 → ほか。"></i>
+{#- 「育成を考慮」の説明は、オン・オフのどちらでも1行(入りきらない分は … にして、文の全体は title に出す)。
+    切り替えで表の上の高さが変わって、表が上下に動かないように #}
+{%- if rec.use_skills %}
+{%- if not rec.growth %}
+{%- set growth_text = "オフ（必要スキルを満たす人だけを推奨し、満たす人の中では負荷の小さい人から並べています）" %}
+{%- elif not rec.requirements %}
+{%- set growth_text = "オン（必要スキルを選ぶと、必要スキルに少し届かない人を育成の候補として先に出します）" %}
+{%- elif rec.ai_has_result %}
+{%- set growth_text = "オン（育成の候補 " ~ rec.growth_count ~ "名。スキルマップのAIの分析（" ~ rec.ai_generated_at ~ "）の「次に伸ばすこと」に挙がったスキル（✨）がある人を優先しています）" %}
+{%- else %}
+{%- set growth_text = "オン（育成の候補 " ~ rec.growth_count ~ "名。スキルマップのAIの分析の結果が無いため、到達度の差だけで選んでいます。「AIで分析」で「次に伸ばすこと」を作ると、それを優先します）" %}
+{%- endif %}
+<div class="small mb-1 text-muted d-flex align-items-center gap-1 recommend-growth-note"><i class="bi bi-mortarboard"></i>
+  <span class="text-truncate" title="育成を考慮: {{ growth_text }}">育成を考慮: {{ growth_text }}</span>
+  <i class="bi bi-info-circle" title="育成を考慮（右上のスイッチ）をオンにすると、育成の候補を先に出します。育成の候補: 届かない必要スキルが、どれも必要レベルの1つ下まで（AIの「次に伸ばすこと」に挙がったスキルは2つ下まで）で、期間中に休みが無く出勤日があり、担当しても負荷が月の出勤時間以下の人。指導役の候補: 必要スキルを満たし期間中に休みが無い人から1人（届かないスキルで Lv3〔教えることができる〕の人を優先）。並び: 育成の候補 → 推奨 → ほか。"></i>
 </div>
 {%- endif %}
 <div class="table-responsive position-relative">
@@ -1648,7 +1657,7 @@
           {%- if row.hourly_leaves %}<div class="text-muted">時間休: {{ row.hourly_leaves|join('、') }}{% if row.more_hourly %} ほか{{ row.more_hourly }}日{% endif %}</div>{% endif %}</td>{% endif %}
         {% if rec.counts_workdays %}<td class="text-end text-nowrap">{{ row.workdays }}日<div class="small text-muted">{{ row.workhours }}h</div></td>{% endif %}
         <td class="text-end text-nowrap">{{ row.load_h }}h <span class="badge text-bg-{{ row.load_level.color }}">{{ row.load_level.label }}</span><div class="small text-muted">担当中 {{ row.open_tasks }}件</div></td>
-        <td class="text-end text-nowrap">{% if rec.scale_label %}{{ row.after_h }}h <span class="badge text-bg-{{ row.after_level.color }}">{{ row.after_level.label }}</span>{% endif %}
+        <td class="text-end text-nowrap">{% if rec.scale_label %}{% if row.people > 1 %}<span class="text-muted small" title="このタスクの負荷 約{{ rec.task_h }}h/月を、担当者{{ row.people }}人で均等割り（1人あたり 約{{ row.share_h }}h/月）">÷{{ row.people }}人</span> {% endif %}{{ row.after_h }}h <span class="badge text-bg-{{ row.after_level.color }}">{{ row.after_level.label }}</span>{% endif %}
           <div class="small {{ 'text-danger' if row.overload else 'text-muted' }}" title="月の出勤時間 {{ row.capacity_h }}h に対して">{% if row.overload %}{{ row.spare_h }}h 超過{% else %}余力 {{ row.spare_h }}h{% endif %}<span class="text-muted">／出勤 {{ row.capacity_h }}h</span></div></td>
         <td class="text-end"><button type="button" class="btn btn-sm btn-outline-primary text-nowrap d-none" data-assign="{{ row.user.id }}" data-name="{{ row.user.display_name }}">担当にする</button></td>
       </tr>
@@ -1706,7 +1715,7 @@
 {% block content %}
 <nav aria-label="breadcrumb">
   <ol class="breadcrumb">
-    <li class="breadcrumb-item"><a href="{{ url_for('tasks.list_tasks') }}">タスク一覧</a></li>
+    <li class="breadcrumb-item"><a href="{{ task_list_url() }}">タスク一覧</a></li>
     <li class="breadcrumb-item"><a href="{{ url_for('tasks.detail', task_id=task.id) }}">詳細</a></li>
     <li class="breadcrumb-item active">計画の編集</li>
   </ol>
@@ -6969,6 +6978,30 @@ a:hover {
     }
     var timer = null;
     var seq = 0;
+    // 推奨の表のボタン(「担当にする」「指導役も担当にする」)で選んだ人 {ユーザーID: 氏名}。「育成を考慮」を
+    // 切り替えたら外す(切り替える前の表で選んだ人が、切り替えた後も選ばれたままにならないように)。担当者の欄で
+    // 直接選んだ人・保存済みの担当者・メールの下書きで入った担当者は外さない
+    var picked = {};
+    var notice = "";   // 外した人の案内(表を作り直した後も出したままにする)
+
+    function releasePicked() {
+      var names = [];
+      Object.keys(picked).forEach(function (id) {
+        var box = byId("asg" + id);
+        if (box && box.checked && !box.disabled) {
+          box.checked = false;
+          names.push(picked[id]);
+        }
+      });
+      picked = {};
+      notice = names.length ? "「育成を考慮」を切り替えたため、切り替える前の表で選んだ担当者（" + names.join("、") +
+        "）を外しました。" : "";
+      if (!names.length) return;
+      setStatus(status, notice, "muted");
+      syncAssignButtons(panel);
+      // 担当者が変わったので、規模と出勤日数の案内も確かめ直す(プログラムで変えたチェックでは change は起きない)
+      if (refreshCapacity) refreshCapacity();
+    }
 
     function refresh() {
       var params = new URLSearchParams();
@@ -6981,6 +7014,10 @@ a:hover {
       });
       var taskId = form.getAttribute("data-task-id");
       if (taskId) params.append("task", taskId);
+      // 今選んでいる担当者(「担当した後」は、その人たちと一緒に担当したときの値〔人数で均等割り〕)
+      Array.prototype.forEach.call(form.querySelectorAll("input[name='assignee_ids']:checked"), function (el) {
+        params.append("assignee_ids", el.value);
+      });
       var growthBox = byId("recommend-growth");
       if (growthBox && growthBox.checked) params.append("growth", "1");
       var mine = ++seq;
@@ -6993,7 +7030,8 @@ a:hover {
         panel.innerHTML = data.html;
         panel.classList.remove("recommend-panel-stale");
         syncAssignButtons(panel);
-        setStatus(status, "推奨の担当者を更新しました。", "muted");
+        setStatus(status, notice || "推奨の担当者を更新しました。", "muted");
+        notice = "";
       }).catch(function (error) {
         if (mine !== seq) return;
         // 古い表は薄くして(入力と合っていないため)、案内は1つだけ出す
@@ -7017,9 +7055,12 @@ a:hover {
         schedule();
       } else if (target.name === "recommend_growth") {
         rememberGrowth(target.checked);
+        releasePicked();
         schedule();
       } else if (target.name === "assignee_ids") {
+        delete picked[(target.id || "").replace(/^asg/, "")];   // 担当者の欄で直接変えた人は、その人の選択にする
         syncAssignButtons(panel);
+        schedule();   // 担当した後の負荷(人数で均等割り)を作り直す
       }
     });
     panel.addEventListener("click", function (event) {
@@ -7028,9 +7069,16 @@ a:hover {
       var box = byId("asg" + button.getAttribute("data-assign"));
       if (!box || box.disabled) return;
       box.checked = !box.checked;
+      var id = button.getAttribute("data-assign");
+      if (box.checked) {
+        picked[id] = button.getAttribute("data-name") || "";
+      } else {
+        delete picked[id];
+      }
       syncAssignButtons(panel);
       // 担当者が変わったので、規模と出勤日数の案内も確かめ直す(プログラムで変えたチェックでは change は起きない)
       if (refreshCapacity) refreshCapacity();
+      schedule();   // 担当した後の負荷(人数で均等割り)を作り直す
     });
     syncAssignButtons(panel);
     // 「育成を考慮」は、このブラウザで最後に選んだ方にする(画面に出した表と違えば作り直す)
