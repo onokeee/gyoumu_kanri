@@ -3007,8 +3007,14 @@ class RoutineWork(db.Model):
 
     @property
     def monthly_share_minutes(self):
-        """1人あたりの月間所要時間(分。複数担当は人数で均等に分ける。routine_share_minutes)。"""
+        """1人あたりの月間所要時間(分。複数担当は有効な担当者の数で均等に分ける。routine_share_minutes)。"""
         return routine_share_minutes(self)
+
+    @property
+    def has_excluded_assignees(self):
+        """均等割りに数えない担当者(無効化した担当者。有効な担当者がいるときだけ)がいるか。"""
+        people = routine_share_people(self)
+        return len(people) < len(self.assignee_list)
 
     def set_assignees(self, users):
         """担当者を設定する(先頭の担当者を assignee_id にも入れる。今の先頭が残るなら先頭はそのまま)。"""
@@ -6113,17 +6119,29 @@ def _round_minutes(value):
             value = int(value)
     return value
 
-def routine_share_minutes(rw):
-    """1人あたりの月間所要時間(分。複数担当は担当者で均等に分ける)。"""
-    minutes = rw.monthly_minutes or 0
-    people = len(rw.assignee_list)
+def routine_share_people(rw):
+    """月間所要時間を均等に分ける担当者(タスクと同じく有効な担当者だけ。無効化した担当者は数えない)。
+
+    担当者が全員無効化されているときは、その全員(定型業務の一覧のヒト別の集計で、付け替えが必要な時間を
+    その人たちの［無効］の行に出すため。マネージャーダッシュボードの負荷には無効化した人の行は無い)。
+    """
+    people = rw.assignee_list
+    active = [u for u in people if u.is_active]
+    return active or people
+
+def _share_of(minutes, people):
     return minutes if people <= 1 else _round_minutes(minutes / people)
+
+def routine_share_minutes(rw):
+    """1人あたりの月間所要時間(分。複数担当は有効な担当者の数で均等に分ける。routine_share_people)。"""
+    return _share_of(rw.monthly_minutes or 0, len(routine_share_people(rw)))
 
 def _person_summary():
     """ヒト別の集計(全データ対象): 総件数・総合計時間(月,分)・手順書 完/未完 件数。
 
-    複数担当の業務は各担当者に1件と数え、時間は担当者で均等に分ける。合計の行は業務の数(1業務を1件)。
-    返り値 (rows, totals)。rows は担当者名順。担当者が無効化されていても計上する。
+    複数担当の業務は各担当者に1件と数え、時間は有効な担当者の数で均等に分ける(タスクと同じ。無効化した担当者は
+    件数だけ数え、時間は 0。担当者が全員無効化されているときはその全員で分ける。routine_share_people)。
+    合計の行は業務の数(1業務を1件)。返り値 (rows, totals)。rows は担当者名順。担当者が無効化されていても行を出す。
     """
     summary = {}
     totals = {"count": 0, "minutes": 0, "done": 0, "undone": 0}
@@ -6131,12 +6149,14 @@ def _person_summary():
     for rw in routines:
         done = "done" if rw.manual_status == MANUAL_DONE else "undone"
         share = routine_share_minutes(rw)
+        sharing = {u.id for u in routine_share_people(rw)}
         for user in rw.assignee_list:
             s = summary.get(user.id)
             if s is None:
                 s = summary[user.id] = {"assignee": user, "count": 0, "minutes": 0, "done": 0, "undone": 0}
             s["count"] += 1
-            s["minutes"] += share
+            if user.id in sharing:
+                s["minutes"] += share
             s[done] += 1
         totals["count"] += 1
         totals["minutes"] += rw.monthly_minutes or 0
@@ -7456,7 +7476,8 @@ def _build_workload(today, users, exclude_task_id=None):
     """ヒト別の負荷(月間目安工数h)と案件状況を集計する。
 
     タスク: 規模を実働工数に換算→期間で月あたりに配分(複数担当は均等割り)。未完了のみ。
-    定型・定期業務: 月間工数(monthly_minutes)。両者を合算して月間負荷(h)を出す。
+    定型・定期業務: 月間工数(monthly_minutes。複数担当はタスクと同じく有効な担当者の数で均等割り)。
+    両者を合算して月間負荷(h)を出す。
     exclude_task_id のタスクは数えない(担当者の推奨で、編集中のタスクを今の負荷に入れないため。15-2)。
     余力 = その人の月の出勤時間(monthly_capacity) − 月間負荷。負荷の水準も出勤時間を基準にする。
     """
@@ -7504,11 +7525,13 @@ def _build_workload(today, users, exclude_task_id=None):
     routines = (RoutineWork.query.options(selectinload(RoutineWork.assignees), selectinload(RoutineWork.assignee)).all()
                 if feature_enabled(FEAT_ROUTINE) else [])
     for rw in routines:
-        share = routine_share_minutes(rw)  # 複数担当は均等割り
-        for user in rw.assignee_list:
-            d = load.get(user.id)
-            if d is None:
-                continue
+        # 複数担当はタスクと同じく、表の行の人(有効な担当者)の数で均等割り(無効化した担当者の分を残さない)
+        assignees = [u for u in rw.assignee_list if u.id in load]
+        if not assignees:
+            continue
+        share = _share_of(rw.monthly_minutes or 0, len(assignees))
+        for user in assignees:
+            d = load[user.id]
             d["routine_cnt"] += 1
             d["routine_min"] += share
 

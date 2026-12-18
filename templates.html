@@ -1855,7 +1855,7 @@
 <div class="card shadow-sm mb-3">
   <div class="card-header bg-white fw-bold">
     <i class="bi bi-people"></i> ヒト別サマリー
-    <i class="bi bi-info-circle text-muted" title="全データが対象（下の絞り込みには連動しません）。複数担当の業務は担当者ごとに1件と数え、時間は人数で均等割り。合計の行は業務の数。"></i>
+    <i class="bi bi-info-circle text-muted" title="全データが対象（下の絞り込みには連動しません）。複数担当の業務は担当者ごとに1件と数え、時間は有効な担当者の人数で均等割り（タスクと同じ。無効化した担当者は件数だけ数え、時間は0。担当者が全員無効化のときはその人たちで均等割り）。合計の行は業務の数。"></i>
   </div>
   <div class="table-responsive">
     <table class="table table-sm table-hover align-middle mb-0 text-end sortable">
@@ -1999,7 +1999,7 @@
 
       <dt class="col-sm-3 text-muted">所要時間(月換算) <i class="bi bi-info-circle text-muted" title="回数×1回の所要時間の月あたりの目安（4週/月・30日/月・期は6か月・年は12か月で換算）。"></i></dt>
       <dd class="col-sm-9">{{ routine.monthly_minutes_label }}
-        {% if routine.assignee_list|length > 1 and routine.monthly_minutes is not none %}<span class="small">（1人あたり {{ routine.monthly_share_minutes }}分）</span>{% endif %}
+        {% if routine.assignee_list|length > 1 and routine.monthly_minutes is not none %}<span class="small">（1人あたり {{ routine.monthly_share_minutes }}分{% if routine.has_excluded_assignees %}。［無効］の担当者は数えません{% endif %}）</span>{% endif %}
       </dd>
 
       <dt class="col-sm-3 text-muted">業務内容</dt>
@@ -3825,7 +3825,7 @@
 <div class="card shadow-sm mt-4">
   <div class="card-header bg-white d-flex justify-content-between align-items-center flex-wrap gap-2">
     <span class="fw-bold"><i class="bi bi-speedometer2"></i> ヒト別 負荷・案件状況
-      <i class="bi bi-info-circle text-muted" title="出勤時間（h/月）は、{{ capacity_basis }}。負荷はその人の出勤時間が基準（低 &lt;半分・中 &lt;出勤時間・高 ≥出勤時間）。余力＝出勤時間−合計。{% if not feature_enabled('tasks') %}定型・定期業務の月間工数の合計です{% else %}タスクの規模を期間で月あたりにならした工数{% if feature_enabled('routine') %}と、定型業務の月間工数{% endif %}の合計です{% endif %}（複数担当は均等割り）。{% if feature_enabled('tasks') %}合計の行の件数・期限超過は、有効な担当者がいるタスクの数（複数担当も1件。未割当・担当者が全員無効化のタスクは含みません）。{% endif %}"></i></span>
+      <i class="bi bi-info-circle text-muted" title="出勤時間（h/月）は、{{ capacity_basis }}。負荷はその人の出勤時間が基準（低 &lt;半分・中 &lt;出勤時間・高 ≥出勤時間）。余力＝出勤時間−合計。{% if not feature_enabled('tasks') %}定型・定期業務の月間工数の合計です{% else %}タスクの規模を期間で月あたりにならした工数{% if feature_enabled('routine') %}と、定型業務の月間工数{% endif %}の合計です{% endif %}（複数担当は有効な担当者の数で均等割り。無効化した担当者は数えません）。{% if feature_enabled('tasks') %}合計の行の件数・期限超過は、有効な担当者がいるタスクの数（複数担当も1件。未割当・担当者が全員無効化のタスクは含みません）。{% endif %}"></i></span>
     <span class="small text-muted">月間の目安工数{{ '（タスク＋定型業務を合算）' if feature_enabled('tasks') and feature_enabled('routine') else ('（タスク）' if feature_enabled('tasks') else '（定型業務）') }}</span>
   </div>
   <div class="table-responsive">
