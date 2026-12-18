@@ -991,7 +991,7 @@
           </td>
           {% elif key == 'scale' %}
           <td class="text-nowrap" data-sort="{{ task.scale_hours if task.scale_label else '' }}">
-            {% if task.scale_label %}{{ task.scale_label }} <small class="text-muted">（約{{ task.scale_hours }}h）</small>{% else %}―{% endif %}
+            {% if task.scale_label %}{{ task.scale_label }}{% else %}―{% endif %}
           </td>
           {% elif key == 'skills' %}
           <td class="small">{{ task.skill_req_labels or '―' }}</td>
@@ -1075,7 +1075,7 @@
       </dd>
 
       <dt class="col-sm-3 text-muted">規模（負荷目安）</dt>
-      <dd class="col-sm-9">{% if task.scale_label %}{{ task.scale_label }}（約{{ task.scale_hours }}h）{% else %}―{% endif %}</dd>
+      <dd class="col-sm-9">{% if task.scale_label %}{{ task.scale_label }}{% else %}―{% endif %}</dd>
       {%- if feature_enabled('skills') %}
 
       <dt class="col-sm-3 text-muted">必要スキル</dt>
@@ -1438,14 +1438,22 @@
                  value="{% if form and can_plan %}{{ form.get('due_date','') }}{% elif task and task.due_date %}{{ task.due_date.strftime('%Y-%m-%d') }}{% endif %}">
         </div>
         <div class="col-md-6 mb-3">
-          <label class="form-label">規模（負荷の目安）{% if not can_plan %} <span class="text-muted small">（マネージャーのみ）</span>{% endif %}</label>
-          <select name="scale" class="form-select" {% if not can_plan %}disabled{% endif %}>
-            <option value="">未設定</option>
-            {% for key, label, hours, days in task_scales %}
-            <option value="{{ key }}" {% if val('scale') == key %}selected{% endif %}>{{ label }}（約{{ hours }}h）</option>
-            {% endfor %}
-          </select>
-          {% if can_plan %}<div class="form-text">担当者が完了までに要する工数で選びます。</div>{% endif %}
+          <label class="form-label" for="scale-input">規模（負荷の目安）{% if not can_plan %} <span class="text-muted small">（マネージャーのみ）</span>{% endif %}</label>
+          {# 時間の数を入れる(0.5 時間きざみ)。「一覧から選ぶ」は JavaScript で出し、選ぶと時間の欄に入れる(送るのは時間の欄だけ) #}
+          <div class="input-group">
+            <input type="number" name="scale" id="scale-input" class="form-control" min="{{ scale_step }}" max="{{ scale_max }}"
+                   step="{{ scale_step }}" inputmode="decimal" placeholder="未設定" value="{{ scale_value }}" {% if not can_plan %}disabled{% endif %}>
+            <span class="input-group-text">h</span>
+            {% if can_plan %}
+            <select id="scale-pick" class="form-select d-none" aria-label="規模を一覧から選ぶ" style="max-width: 11rem;">
+              <option value="">一覧から選ぶ</option>
+              {% for value, label in scale_picks %}
+              <option value="{{ value }}">{{ label }}</option>
+              {% endfor %}
+            </select>
+            {% endif %}
+          </div>
+          {% if can_plan %}<div class="form-text">担当者が完了までに要する工数を、時間（{{ scale_step }} 時間きざみ）で入れるか一覧から選びます（1日＝8h・1週＝40h・1か月＝160h）。空なら未設定。</div>{% endif %}
         </div>
       </div>
       {% if can_plan %}
@@ -1455,16 +1463,21 @@
 
       <div class="mb-3">
         <label class="form-label">担当者(複数選択可){% if not editing %} <span class="text-danger">*</span>{% endif %}{% if not can_plan %} <span class="text-muted small">（マネージャーのみ変更可）</span>{% endif %}</label>
-        <div class="row row-cols-2 row-cols-md-3 g-1 border rounded p-2">
-          {% for u in users %}
-          <div class="col">
-            <div class="form-check">
-              <input class="form-check-input" type="checkbox" name="assignee_ids" value="{{ u.form_key }}"
-                     id="asg{{ u.id }}" {% if u.id in selected_assignees %}checked{% endif %}
-                     {% if not can_plan %}disabled{% endif %}>
-              <label class="form-check-label small" for="asg{{ u.id }}">{{ u.display_name }}{% if not u.is_active %} <span class="text-muted">［無効］</span>{% endif %}
-                {%- if assignee_shifts[u.id] %} <span class="badge rounded-pill text-bg-light border fw-normal" title="勤務">{{ assignee_shifts[u.id] }}</span>{% endif %}</label>
+        {# 勤務ごとに、勤務の名前の横のバーとその勤務のメンバー(app.py の assignee_shift_groups。勤務が無ければ分けない) #}
+        <div class="border rounded p-2">
+          {% for g in assignee_groups %}
+          {% if g.name is not none %}<div class="assignee-shift-bar{% if not loop.first %} mt-2{% endif %}"><i class="bi bi-clock"></i> {{ g.name }} <span class="fw-normal text-muted">（{{ g.users|length }}名）</span></div>{% endif %}
+          <div class="row row-cols-2 row-cols-md-3 g-1">
+            {% for u in g.users %}
+            <div class="col">
+              <div class="form-check">
+                <input class="form-check-input" type="checkbox" name="assignee_ids" value="{{ u.form_key }}"
+                       id="asg{{ u.id }}" {% if u.id in selected_assignees %}checked{% endif %}
+                       {% if not can_plan %}disabled{% endif %}>
+                <label class="form-check-label small" for="asg{{ u.id }}">{{ u.display_name }}{% if not u.is_active %} <span class="text-muted">［無効］</span>{% endif %}</label>
+              </div>
             </div>
+            {% endfor %}
           </div>
           {% endfor %}
         </div>
@@ -2136,15 +2149,20 @@
         {% if can_assign %}
         {# 担当者の欄を送ったことの印(チェックをすべて外した送信と、この欄の無い送信を見分ける) #}
         <input type="hidden" name="assignees_sent" value="1">
-        <div class="row row-cols-2 row-cols-md-3 g-1 border rounded p-2">
-          {% for u in users %}
-          <div class="col">
-            <div class="form-check">
-              <input class="form-check-input" type="checkbox" name="assignee_ids" value="{{ u.form_key }}"
-                     id="rasg{{ u.id }}" {% if u.id in selected_assignees %}checked{% endif %}>
-              <label class="form-check-label small" for="rasg{{ u.id }}">{{ u.display_name }}{% if not u.is_active %} <span class="text-muted">［無効］</span>{% endif %}
-                {%- if assignee_shifts[u.id] %} <span class="badge rounded-pill text-bg-light border fw-normal" title="勤務">{{ assignee_shifts[u.id] }}</span>{% endif %}</label>
+        {# 勤務ごとに、勤務の名前の横のバーとその勤務のメンバー(app.py の assignee_shift_groups。勤務が無ければ分けない) #}
+        <div class="border rounded p-2">
+          {% for g in assignee_groups %}
+          {% if g.name is not none %}<div class="assignee-shift-bar{% if not loop.first %} mt-2{% endif %}"><i class="bi bi-clock"></i> {{ g.name }} <span class="fw-normal text-muted">（{{ g.users|length }}名）</span></div>{% endif %}
+          <div class="row row-cols-2 row-cols-md-3 g-1">
+            {% for u in g.users %}
+            <div class="col">
+              <div class="form-check">
+                <input class="form-check-input" type="checkbox" name="assignee_ids" value="{{ u.form_key }}"
+                       id="rasg{{ u.id }}" {% if u.id in selected_assignees %}checked{% endif %}>
+                <label class="form-check-label small" for="rasg{{ u.id }}">{{ u.display_name }}{% if not u.is_active %} <span class="text-muted">［無効］</span>{% endif %}</label>
+              </div>
             </div>
+            {% endfor %}
           </div>
           {% endfor %}
         </div>
@@ -6512,6 +6530,16 @@ a:hover {
 .recommend-table tr.recommend-sub > td {
   padding-top: 0;
 }
+/* 担当者の欄の勤務の見出し(横のバー。その下にその勤務のメンバー) */
+.assignee-shift-bar {
+  background: var(--bs-tertiary-bg);
+  border-left: 3px solid var(--bs-primary);
+  border-radius: .25rem;
+  padding: .15rem .5rem;
+  margin-bottom: .25rem;
+  font-size: .875em;
+  font-weight: 600;
+}
 .recommend-panel-stale {
   opacity: 0.5;
 }
@@ -6948,6 +6976,23 @@ a:hover {
     box.textContent = names.length ? names.length + "件を選択中: " + names.join("、") : "選んでいません（開いて選ぶ）";
   }
 
+  // ---- 規模(時間の数)の「一覧から選ぶ」 ----
+  // 選んだ時間を規模の欄に入れて、欄の変更として知らせる(推奨の表・規模と出勤時間の案内を作り直す)。
+  // 選択肢は選ぶための一覧なので、入れた後は「一覧から選ぶ」に戻す(時間の欄がいつも今の値)
+  function setupScalePick(form) {
+    var pick = byId("scale-pick");
+    var input = form.elements["scale"];
+    if (!pick || !input || input.disabled) return;
+    pick.classList.remove("d-none");
+    pick.addEventListener("change", function () {
+      if (!pick.value) return;
+      input.value = pick.value;
+      pick.value = "";
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      input.focus();
+    });
+  }
+
   // ---- 推奨の担当者 ----
   function syncAssignButtons(panel) {
     Array.prototype.forEach.call(panel.querySelectorAll("[data-assign]"), function (button) {
@@ -7363,6 +7408,7 @@ a:hover {
     var form = byId("task-form");
     if (!form) return;
     updateSkillSummary(form);
+    setupScalePick(form);
     var refresh = setupRecommend(form);
     refreshCapacity = setupCapacity(form);
     setupMailDrop(form, refresh);
