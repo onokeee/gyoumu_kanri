@@ -2773,8 +2773,68 @@ class WorkShiftCode(db.Model):
     kind = db.Column(db.String(16), nullable=False, default=SHIFT_KIND_WORK)
     sort_order = db.Column(db.Integer, nullable=False, default=0)
 
+    # 出勤・退勤の時刻(別のテーブル。出勤・臨時出勤の種類の記号だけ。無ければ None)
+    time = db.relationship("WorkShiftCodeTime", uselist=False, back_populates="code", cascade="all, delete-orphan")
+
+    @property
+    def time_label(self):
+        """出勤・退勤の時刻の表示(「8:30〜17:15（休憩60分）」。時刻が無ければ "")。"""
+        return self.time.label if self.time is not None else ""
+
     def __repr__(self):
         return f"<WorkShiftCode {self.code} {self.label} {self.kind}>"
+
+# 出勤・退勤の日(勤務表でその記号を付けた日に対して)。夜勤のように日をまたぐ勤務のため、前日・当日・翌日から選ぶ
+SHIFT_TIME_DAYS = ((-1, "前日"), (0, "当日"), (1, "翌日"))
+SHIFT_TIME_DAY_LABELS = dict(SHIFT_TIME_DAYS)
+SHIFT_SPAN_MAX_MINUTES = 24 * 60   # 出勤から退勤までの長さの上限(24時間)
+
+def minutes_text(minutes):
+    """0時からの分を「8:30」の形にする。"""
+    return "{}:{:02d}".format(minutes // 60, minutes % 60)
+
+class WorkShiftCodeTime(db.Model):
+    """勤務表の記号(出勤・臨時出勤の種類)の出勤・退勤の時刻と休憩。記号1つに1行。すべての環境で共通(SHARED_BIND)。
+
+    新しいテーブル(work_shift_codes は変えない)。出勤・退勤の日(start_day・end_day)は、勤務表でその記号を付けた日に
+    対する前日(-1)・当日(0)・翌日(1)。時刻(start_minute・end_minute)は 0時からの分(0〜1439)。実働の時間
+    (work_minutes)= 退勤 − 出勤 − 休憩。余力の分母(5-7)・担当者の推奨と規模の案内(15-2)の出勤時間に使う(16-1)。
+    """
+    __bind_key__ = SHARED_BIND
+    __tablename__ = "work_shift_code_times"
+
+    code_id = db.Column(db.Integer, db.ForeignKey("work_shift_codes.id"), primary_key=True)
+    start_day = db.Column(db.Integer, nullable=False, default=0)
+    start_minute = db.Column(db.Integer, nullable=False, default=0)
+    end_day = db.Column(db.Integer, nullable=False, default=0)
+    end_minute = db.Column(db.Integer, nullable=False, default=0)
+    break_minutes = db.Column(db.Integer, nullable=False, default=0)
+    updated_at = db.Column(db.DateTime, default=datetime.now, onupdate=datetime.now)
+
+    code = db.relationship("WorkShiftCode", back_populates="time")
+
+    @property
+    def span_minutes(self):
+        """出勤から退勤までの分(休憩を含む)。"""
+        return (self.end_day * 1440 + self.end_minute) - (self.start_day * 1440 + self.start_minute)
+
+    @property
+    def work_minutes(self):
+        """実働の分(退勤 − 出勤 − 休憩。負にはしない)。"""
+        return max(self.span_minutes - (self.break_minutes or 0), 0)
+
+    @property
+    def label(self):
+        """「8:30〜17:15（休憩60分）」。日をまたぐときは「前日 22:00〜当日 6:00」のように日も付ける。"""
+        start, end = minutes_text(self.start_minute), minutes_text(self.end_minute)
+        if self.start_day or self.end_day:
+            start = "{} {}".format(SHIFT_TIME_DAY_LABELS.get(self.start_day, ""), start)
+            end = "{} {}".format(SHIFT_TIME_DAY_LABELS.get(self.end_day, ""), end)
+        rest = "（休憩{}分）".format(self.break_minutes) if self.break_minutes else ""
+        return "{}〜{}{}".format(start, end, rest)
+
+    def __repr__(self):
+        return f"<WorkShiftCodeTime code={self.code_id} {self.label}>"
 
 class UserNameOverride(db.Model):
     """admin がシステム管理の「ユーザー」で決めた氏名(ログインIDごと。18 章)。すべての環境で共通(SHARED_BIND)。
@@ -7210,15 +7270,40 @@ def toggle_operation(op_id):
 
 manager_bp = Blueprint("manager", __name__, url_prefix="/manager")
 
-# ヒト別 月間負荷(目安工数h)の水準。フルタイム≒160h/月 を基準に色分け。
+# ヒト別 月間負荷(目安工数h)の水準は、その人の月の出勤時間(余力の分母。monthly_capacity)を基準に色分けする
+# (出勤時間以上=高・半分以上=中・ほか=低)。出勤表・年休を使わない環境(2-8)は、フルタイム _LOAD_FULL h/月を基準にする。
 _LOAD_FULL = 160
+CAPACITY_DAYS = 30   # 余力の分母の期間(今日から30日。負荷の「月あたり」〔30日で換算〕と同じ長さ)
 
-def _load_level(total_h):
-    if total_h >= _LOAD_FULL:
-        return {"label": "高", "color": "danger", "pct": min(100, round(total_h / _LOAD_FULL * 100))}
-    if total_h >= _LOAD_FULL / 2:
-        return {"label": "中", "color": "warning", "pct": round(total_h / _LOAD_FULL * 100)}
-    return {"label": "低", "color": "success", "pct": round(total_h / _LOAD_FULL * 100)}
+def _load_level(total_h, full=_LOAD_FULL):
+    """負荷の水準(低・中・高)。full はその人の月の出勤時間(0 以下なら、負荷があれば高)。"""
+    if full <= 0:
+        return ({"label": "高", "color": "danger", "pct": 100} if total_h > 0
+                else {"label": "低", "color": "success", "pct": 0})
+    if total_h >= full:
+        return {"label": "高", "color": "danger", "pct": min(100, round(total_h / full * 100))}
+    if total_h >= full / 2:
+        return {"label": "中", "color": "warning", "pct": round(total_h / full * 100)}
+    return {"label": "低", "color": "success", "pct": round(total_h / full * 100)}
+
+def monthly_capacity(users, today):
+    """人ごとの月の出勤時間 {ユーザーID: h}(余力の分母)。
+
+    出勤表・年休を使う環境は、今日から CAPACITY_DAYS 日の出勤時間(16-1 の work_by_user。勤務表の記号の出勤・退勤の
+    時刻〔時刻の無い記号・記号の無い営業日は1日 TASK_DAY_HOURS 時間〕。年休の全休の日は除き、半休は半分)。
+    使わない環境は、全員フルタイム _LOAD_FULL h/月(以前の版と同じ)。
+    """
+    if not feature_enabled(FEAT_LEAVES):
+        return {u.id: float(_LOAD_FULL) for u in users}
+    work = work_by_user(users, today, today + timedelta(days=CAPACITY_DAYS - 1))
+    return {u.id: round(work.get(u.id, (0, 0.0))[1], 1) for u in users}
+
+def capacity_basis_text():
+    """余力の分母の説明(画面の i の説明・AI に渡す材料)。"""
+    if not feature_enabled(FEAT_LEAVES):
+        return "フルタイム{}h/月".format(_LOAD_FULL)
+    return ("今日から{}日間の出勤時間（勤務表の記号の出勤・退勤の時刻と休憩から。時刻の無い記号・記号の無い営業日は"
+            "1日{}時間。年休の全休の日は除き、半休は半分）".format(CAPACITY_DAYS, TASK_DAY_HOURS))
 
 def _build_workload(today, users, exclude_task_id=None):
     """ヒト別の負荷(月間目安工数h)と案件状況を集計する。
@@ -7226,7 +7311,9 @@ def _build_workload(today, users, exclude_task_id=None):
     タスク: 規模を実働工数に換算→期間で月あたりに配分(複数担当は均等割り)。未完了のみ。
     定型・定期業務: 月間工数(monthly_minutes)。両者を合算して月間負荷(h)を出す。
     exclude_task_id のタスクは数えない(担当者の推奨で、編集中のタスクを今の負荷に入れないため。15-2)。
+    余力 = その人の月の出勤時間(monthly_capacity) − 月間負荷。負荷の水準も出勤時間を基準にする。
     """
+    capacity = monthly_capacity(users, today)
     load = {
         u.id: {
             "user": u, "doing": 0, "todo": 0, "hold": 0, "overdue": 0,
@@ -7284,13 +7371,15 @@ def _build_workload(today, users, exclude_task_id=None):
         task_h = round(d["task_h"], 1)
         routine_h = round(d["routine_min"] / 60.0, 1)
         total_h = round(task_h + routine_h, 1)
+        capacity_h = capacity.get(u.id, float(_LOAD_FULL))
         rows.append({
             "user": u, "doing": d["doing"], "todo": d["todo"], "hold": d["hold"],
             "overdue": d["overdue"], "task_open": d["doing"] + d["todo"] + d["hold"],
             "task_h": task_h, "routine_cnt": d["routine_cnt"],
             "routine_h": routine_h, "total_h": total_h,
-            "spare": round(_LOAD_FULL - total_h, 1),  # 余力(フルタイム160h/月に対する残り。負=超過)
-            "level": _load_level(total_h),
+            "capacity_h": capacity_h,                    # 月の出勤時間(余力の分母)
+            "spare": round(capacity_h - total_h, 1),     # 余力(出勤時間に対する残り。負=超過)
+            "level": _load_level(total_h, capacity_h),
         })
     rows.sort(key=lambda r: r["total_h"], reverse=True)
 
@@ -7302,6 +7391,7 @@ def _build_workload(today, users, exclude_task_id=None):
         "routine_cnt": sum(r["routine_cnt"] for r in rows),
         "routine_h": round(sum(r["routine_h"] for r in rows), 1),
         "total_h": round(sum(r["total_h"] for r in rows), 1),
+        "capacity_h": round(sum(r["capacity_h"] for r in rows), 1),
         "spare": round(sum(r["spare"] for r in rows), 1),
     }
     return rows, totals
@@ -7774,6 +7864,7 @@ def manager_dashboard():
         workload_rows=workload_rows,
         workload_totals=workload_totals,
         load_full=_LOAD_FULL,
+        capacity_basis=capacity_basis_text(),   # 余力の分母の説明(出勤時間。5-7)
         task_counts=task_counts,
         task_colors=STATUS_COLORS,
         task_overdue=task_overdue,
@@ -8804,6 +8895,7 @@ def _person_material(user, facts, workload_row):
         "due_soon": [f for f in open_tasks if f["due_soon"]],
         "doing_count": sum(1 for f in open_tasks if f["status"] == STATUS_DOING),
         "total_h": workload_row["total_h"] if workload_row else 0.0,
+        "capacity_h": workload_row["capacity_h"] if workload_row else float(_LOAD_FULL),   # 月の出勤時間(5-7)
         "spare": workload_row["spare"] if workload_row else 0.0,
         # 動きの有無(無ければ AI を使わず「今週の記載なし」にする)
         "has_activity": bool(comments or changes or completed or created),
@@ -8978,7 +9070,7 @@ def person_material_text(p, period):
     lines = [
         "氏名: {}".format(p["name"]),
         "期間: {}".format(period),
-        "月間負荷: {:.1f}h ／ 余力: {:.1f}h".format(p["total_h"], p["spare"]),
+        "月間負荷: {:.1f}h ／ 月の出勤時間: {:.1f}h ／ 余力: {:.1f}h".format(p["total_h"], p.get("capacity_h", _LOAD_FULL), p["spare"]),
         "",
     ]
     _section(lines, "期間内に完了したタスク（成果は実績）", [
@@ -9087,7 +9179,8 @@ def person_rule_text(p):
     _block(lines, "状況の変化", changes)
     _block(lines, "課題・遅れ", issues)
     _block(lines, "来週の予定", plans)
-    _block(lines, "負荷", ["月間負荷 {:.1f}h ／ 余力 {:.1f}h".format(p["total_h"], p["spare"])])
+    _block(lines, "負荷", ["月間負荷 {:.1f}h ／ 月の出勤時間 {:.1f}h ／ 余力 {:.1f}h".format(
+        p["total_h"], p.get("capacity_h", _LOAD_FULL), p["spare"])])
     return "\n".join(lines)
 
 def no_activity_text(p):
@@ -11932,6 +12025,14 @@ def _progress_rewrite_item(t, c, user_id, name, reason):
             "user_id": user_id, "name": name, "at": c["at"], "body": c["body"], "reason": reason,
             "ai": None, "suggestion": None}
 
+def _over_capacity(row):
+    """④ の行(abilities の rows)の負荷が、その人の月の出勤時間(余力の分母。5-7)以上か。
+
+    以前の版で保存した材料(capacity_h が無い)はフルタイム _LOAD_FULL h/月で比べる。負荷が 0 の人は含めない。
+    """
+    load_h = row.get("load_h") or 0
+    return load_h > 0 and load_h >= row.get("capacity_h", _LOAD_FULL)
+
 def _abilities_section(tasks, members, period, now, progress, outputs):
     """④ 各人の能力(総合)。指導の参考の値(順位・点数は付けない。表示名順)。"""
     today = now.date()
@@ -11972,6 +12073,7 @@ def _abilities_section(tasks, members, period, now, progress, outputs):
             "task_open": w["task_open"] if w else 0,
             "load_h": w["total_h"] if w else 0.0,
             "load_level": w["level"] if w else None,
+            "capacity_h": w["capacity_h"] if w else float(_LOAD_FULL),   # 月の出勤時間(余力の分母。5-7)
             "lead_time": out.get("lead_time"),
             "completed": out.get("completed", 0),
             "money_act": out.get("money_act", 0.0),
@@ -12057,7 +12159,7 @@ ACTION_CAPS = {
 # ルールの推奨アクションの元になる項目(_action_candidates で作る種類と揃える)
 RULE_ACTION_SOURCES = (
     "期限超過", "マネージャーのコメントに返信なし", "計画の遅れ", "進行中なのに記載がない", "期限が近いのに未着手",
-    "計画なし", "長い保留", "負荷が高い（{}h/月以上）".format(_LOAD_FULL), "対応できる人が1名以下の業務",
+    "計画なし", "長い保留", "負荷が高い（月の出勤時間以上）", "対応できる人が1名以下の業務",
     "保有者が1名以下のスキル", "成果や進捗の書き直し推奨",
 )
 
@@ -12261,16 +12363,17 @@ def _action_candidates(data):
                   "{}の保留の理由と再開の条件を確認してください（担当者がいません）".format(q)),
              "保留が{}営業日続いています".format(days)))
     for row in data["abilities"]["rows"]:
-        if row["load_h"] < _LOAD_FULL:
+        capacity_h = row.get("capacity_h", _LOAD_FULL)   # 月の出勤時間(余力の分母。5-7)
+        if not _over_capacity(row):
             continue
-        add("load", 58 + min((row["load_h"] - _LOAD_FULL) / 20.0, 5),
+        add("load", 58 + min((row["load_h"] - capacity_h) / 20.0, 5),
             "{}さんの負荷を下げる（タスクの割り振り・期限の見直し）".format(row["name"]),
             {"kind": "person", "id": row["user_id"], "label": row["name"]},
-            "月間の目安工数がフルタイム（{}h/月）以上。".format(_LOAD_FULL),
-            ["負荷 {}h/月".format(row["load_h"]), "未完了のタスク {}件".format(row["task_open"]),
-             "進行中 {}件".format(row["doing"])],
+            "月間の目安工数が月の出勤時間（{}h/月）以上。".format(capacity_h),
+            ["負荷 {}h/月".format(row["load_h"]), "出勤時間 {}h/月".format(capacity_h),
+             "未完了のタスク {}件".format(row["task_open"]), "進行中 {}件".format(row["doing"])],
             ("{}さんのタスクの割り振りや期限を見直して、負荷を下げてください".format(row["name"]),
-             "月間の目安工数が{}h/月で、フルタイム（{}h/月）以上です".format(row["load_h"], _LOAD_FULL)))
+             "月間の目安工数が{}h/月で、月の出勤時間（{}h/月）以上です".format(row["load_h"], capacity_h)))
     for op in skills["single_operations"]:
         add("operation", 55 + (1 if op["capable_count"] == 0 else 0),
             "業務「{}」を対応できる人を増やす（育成・引き継ぎの計画）".format(op["name"]),
@@ -12778,8 +12881,8 @@ def person_numbers_text(data, user_id):
     rewrite_label = "書き直し推奨（ルール＋AIの判定）" if data.get("ai_applied") else "ルールで書き直し推奨"
     if ab:
         level = ab["load_level"]["label"] if ab["load_level"] else "―"
-        lines.append("・現時点の担当: 進行中 {}件 ／ 未完了 {}件 ／ 負荷 {}h/月（水準 {}。フルタイム {}h/月）".format(
-            ab["doing"], ab["task_open"], ab["load_h"], level, _LOAD_FULL))
+        lines.append("・現時点の担当: 進行中 {}件 ／ 未完了 {}件 ／ 負荷 {}h/月（水準 {}。月の出勤時間 {}h/月）".format(
+            ab["doing"], ab["task_open"], ab["load_h"], level, ab.get("capacity_h", _LOAD_FULL)))
     if pr:
         lines.append("・現時点の遅れ: 期限超過 {}件 ／ 期限が近いのに未着手 {}件 ／ 進行中なのに記載がない {}件 ／ 保留 {}件".format(
             pr["overdue"], pr["due_soon"], pr["stale"], pr["hold"]))
@@ -15185,13 +15288,13 @@ def executive_summary_text(data, period_label, applied):
     無ければ urgent_actions を actions_prose の文章にしたもの。
     """
     progress = data["progress"]["team"]
-    heavy = [r for r in data["abilities"]["rows"] if (r.get("load_h") or 0) >= _LOAD_FULL]
+    heavy = [r for r in data["abilities"]["rows"] if _over_capacity(r)]
     counts = (("期限超過", progress["overdue"], "件"), ("期限が近いのに未着手", progress["due_soon"], "件"),
               ("進行中なのに記載がない", progress["stale"], "件"),
               # 計画の遅れ(遅れの手順のあるタスク)・計画なし(19 章。数え方は 9-3)
               ("計画の遅れ", progress.get("plan_delay", 0), "件"), ("計画なし", progress.get("plan_missing", 0), "件"),
               ("担当者の返信がないマネージャーのコメント", progress["mc_no_reply"], "件"), ("保留", progress["hold"], "件"),
-              ("負荷がフルタイム（{}h/月）以上の人".format(_LOAD_FULL), len(heavy), "名"))
+              ("負荷が月の出勤時間以上の人", len(heavy), "名"))
     shown = ["{} {}{}".format(label, n, unit) for label, n, unit in counts if n]
     head = "{} 時点（メンバー {}名・集計の期間: {}）で、{}".format(
         data["now"].strftime("%Y/%m/%d %H:%M"), len(data["members"]), period_label,
@@ -19512,12 +19615,14 @@ def apply_task_skills(task, chosen):
 #   ・期間(開始日〜期限。task_period)の中に年休(半休を含む)、または勤務表(16 章)の「年休」の種類の記号の日
 #     (年休の充当日など)がある人は、その期間は対応できないため推奨にしない(表には「休みあり」として休みの日を出す。
 #     マネージャーが担当にすることはできる)
-#   ・期間中の出勤日数(勤務表で出勤・臨時出勤の日。記号の無い日は営業日。半休は 0.5 日)を出し、0 日の人も推奨にしない
+#   ・期間中の出勤日数(勤務表で出勤・臨時出勤の日。記号の無い日は営業日。半休は 0.5 日)と出勤時間(勤務表の記号の
+#     出勤・退勤の時刻。時刻の無い日は1日 TASK_DAY_HOURS 時間。16-1 の day_work_hours)を出し、0 日の人も推奨にしない
 #   ・必要スキルの到達度(スキルマップの到達度。未評価は Lv0)をすべて満たす人を推奨にする(必要スキルが無ければ全員)
 #   ・負荷: 今の負荷(月の目安工数。マネージャーダッシュボードの「ヒト別 負荷・案件状況」と同じ計算〔_build_workload〕。
 #     未完了のタスクの規模を期間で月あたりにならしたもの〔複数担当は等分〕＋定型業務の月の工数。編集中のタスクは除く)と、
 #     このタスクを1人で担当したときの負荷(＋このタスクの規模を期間で月あたりにならしたもの〔scale_monthly_hours〕)を出す。
-#     このタスクを足すとフルタイム(_LOAD_FULL h/月)を超える人は推奨にしない(規模が無ければ今の負荷だけで比べる)
+#     このタスクを足すとその人の月の出勤時間(余力の分母。5-7 の monthly_capacity。出勤表・年休を使わない環境は
+#     フルタイム _LOAD_FULL h/月)を超える人は推奨にしない(規模が無ければ今の負荷だけで比べる)
 #   ・並び: 推奨 → 休みが無い → 満たす必要スキルの数が多い → 不足の合計が小さい → 負荷が超えない
 #           → このタスクを足した後の負荷が小さい → 担当中(未完了)のタスクが少ない → 出勤日数が多い
 #           → 必要スキルの到達度の合計が大きい → 表示名
@@ -19629,9 +19734,9 @@ def recommend_assignees(levels, start, due, task_id=None, today=None, scale=None
         rest = {leave.leave_date: _leave_label(leave, today) for leave in user_leaves
                 if leave.leave_type not in LEAVE_HOURLY_TYPES}
         hourly = [_leave_label(leave, today) for leave in user_leaves if leave.leave_type in LEAVE_HOURLY_TYPES]
-        workdays = None
+        workdays = workhours = None
         if period_days:
-            workdays = 0
+            workdays, workhours = 0, 0.0
             leave_on = {leave.leave_date: leave for leave in user_leaves}
             for day in period_days:
                 code = day_codes.get((shift.id, day)) if shift is not None else None
@@ -19639,23 +19744,29 @@ def recommend_assignees(levels, start, due, task_id=None, today=None, scale=None
                 if kind == SHIFT_KIND_LEAVE:
                     rest.setdefault(day, "{}（{}）".format(_date_label(day, today), codes[code].label))
                 elif kind in SHIFT_WORKING_KINDS:
-                    workdays += leave_workday_share(leave_on.get(day))
+                    share = leave_workday_share(leave_on.get(day))
+                    workdays += share
+                    workhours += share * day_work_hours(code, codes, day)
         rest = sorted(rest.items())
         no_workday = workdays is not None and workdays <= 0
         load_h = workload[user.id]["total_h"] if user.id in workload else 0.0
+        # 月の出勤時間(余力の分母。マネージャーダッシュボードと同じ)
+        capacity_h = workload[user.id]["capacity_h"] if user.id in workload else float(_LOAD_FULL)
         after_h = round(load_h + task_h, 1)
-        overload = after_h > _LOAD_FULL
+        overload = after_h > capacity_h
         rows.append({
             "user": user, "shift": shift, "detail": detail, "met": met, "short": short, "total": total,
             "leaves": [label for _day, label in rest[:RECOMMEND_LEAVE_SHOWN]],
             "more_leaves": max(0, len(rest) - RECOMMEND_LEAVE_SHOWN), "has_leave": bool(rest),
             "hourly_leaves": hourly[:RECOMMEND_LEAVE_SHOWN], "more_hourly": max(0, len(hourly) - RECOMMEND_LEAVE_SHOWN),
             "workdays": _fmt_num(workdays) if workdays is not None else "", "workday_count": workdays or 0,
+            "workhours": _fmt_num(round(workhours, 1)) if workhours is not None else "",
             "no_workday": no_workday, "open_tasks": loads.get(user.id, 0),
             # 負荷(月の目安工数 h)。今・このタスクを足した後・残り(負は超過)と、その水準(低・中・高)
-            "load_h": _fmt_num(load_h), "load_level": _load_level(load_h),
-            "after_h": _fmt_num(after_h), "after_level": _load_level(after_h),
-            "spare_h": _fmt_num(round(abs(_LOAD_FULL - after_h), 1)), "overload": overload, "after_value": after_h,
+            "load_h": _fmt_num(load_h), "load_level": _load_level(load_h, capacity_h),
+            "after_h": _fmt_num(after_h), "after_level": _load_level(after_h, capacity_h),
+            "capacity_h": _fmt_num(capacity_h),
+            "spare_h": _fmt_num(round(abs(capacity_h - after_h), 1)), "overload": overload, "after_value": after_h,
             "recommended": met == len(reqs) and not rest and not no_workday and not overload,
         })
     rows.sort(key=lambda r: (not r["recommended"], r["has_leave"] or r["no_workday"], -r["met"], r["short"],
@@ -19676,44 +19787,28 @@ def recommend_assignees(levels, start, due, task_id=None, today=None, scale=None
         "long_period": use_leaves and period is not None and not period_days,
         # この環境で使う機能(2-8)。画面の説明・列を変える
         "use_skills": use_skills, "use_leaves": use_leaves, "use_routine": feature_enabled(FEAT_ROUTINE),
-        # このタスクの規模と、月あたりの目安工数(1人で担当したとき)。フルタイムの基準
+        # このタスクの規模と、月あたりの目安工数(1人で担当したとき)。余力の基準(人ごとの月の出勤時間。5-7)
         "scale_label": TASK_SCALE_LABELS.get(scale, ""),
         "task_h": _fmt_num(task_h),
         "load_full": _LOAD_FULL,
+        "capacity_basis": capacity_basis_text(),
     }
 
-# ---- 規模と期間の出勤日数(登録・編集の画面の案内) ----
-# 開始日〜期限の出勤日数(担当者がいればその人たちの出勤日数の合計〔勤務表で出勤・臨時出勤の日。記号の無い日は営業日。
-# 年休の日は除き、半休は 0.5 日〕、いなければ営業日の数)を、1日 TASK_DAY_HOURS 時間として規模の実働工数(時間)と比べ、
-# 規模のほうが大きいときに案内する(登録・保存は止めない。画面では欄の下に出し、保存の前に確かめる。保存の後にも出す)。
-TASK_DAY_HOURS = 8   # 1日の実働の時間(規模の換算〔8h/日・40h/週・160h/月〕と同じ)
+# ---- 規模と期間の出勤時間(登録・編集の画面の案内) ----
+# 開始日〜期限の出勤時間(担当者がいればその人たちの出勤時間の合計〔勤務表で出勤・臨時出勤の日の、記号の出勤・退勤の
+# 時刻から出した時間。時刻の無い記号・記号の無い営業日は1日 TASK_DAY_HOURS 時間。年休の日は除き、半休は半分。16-1 の
+# work_by_user〕、いなければ営業日の数×TASK_DAY_HOURS 時間)を規模の実働工数(時間)と比べ、規模のほうが大きいときに
+# 案内する(登録・保存は止めない。画面では欄の下に出し、保存の前に確かめる。保存の後にも出す)。
+TASK_DAY_HOURS = 8   # 1日の実働の時間(規模の換算〔8h/日・40h/週・160h/月〕と同じ。時刻の無い出勤の日の時間)
 
 def workdays_by_user(users, first, last):
     """first〜last の、人ごとの出勤日数 {ユーザーID: 日数}(勤務表で出勤・臨時出勤の日。記号の無い日は営業日。
-    年休の日は除き、半休は 0.5 日。15-2 の推奨の出勤日数と同じ数え方)。
+    年休の日は除き、半休は 0.5 日。15-2 の推奨の出勤日数と同じ数え方。16-1 の work_by_user)。
     """
-    ids = [u.id for u in users]
-    if not ids or first > last:
-        return {}
-    shift_by_user = user_shift_map(ids)
-    codes = shift_codes()
-    day_codes = shift_day_codes({sh.id for sh in shift_by_user.values()}, first, last) if shift_by_user else {}
-    leave_on = {(lv.user_id, lv.leave_date): lv for lv in LeaveRequest.query.filter(
-        LeaveRequest.user_id.in_(ids), LeaveRequest.leave_date >= first, LeaveRequest.leave_date <= last)}
-    result = {}
-    for user in users:
-        shift = shift_by_user.get(user.id)
-        count, day = 0, first
-        while day <= last:
-            code = day_codes.get((shift.id, day)) if shift is not None else None
-            if day_kind(code, codes, day) in SHIFT_WORKING_KINDS:
-                count += leave_workday_share(leave_on.get((user.id, day)))
-            day += timedelta(days=1)
-        result[user.id] = count
-    return result
+    return {user_id: days for user_id, (days, _hours) in work_by_user(users, first, last).items()}
 
 def task_capacity_alert(scale, start, due, assignees):
-    """規模が開始日〜期限の出勤日数を超えるときの案内の文(超えない・確かめられないときは None)。
+    """規模が開始日〜期限の出勤時間を超えるときの案内の文(超えない・確かめられないときは None)。
 
     開始日・期限・規模のどれかが無い・開始日が期限より後・期間が長すぎる(SHIFT_DAYS_MAX 日以上)ときは確かめない。
     担当者は有効な人だけを数える(無効化した担当者は出勤しないため。登録・編集の画面・確かめ直し・保存の後で同じ)。
@@ -19725,17 +19820,20 @@ def task_capacity_alert(scale, start, due, assignees):
     assignees = [u for u in assignees or () if getattr(u, "is_active", True)]
     use_leaves = feature_enabled(FEAT_LEAVES)   # 出勤表・年休を使わない環境(2-8)は営業日で数える
     if assignees and use_leaves:
-        workdays = sum(workdays_by_user(assignees, start, due).values())
-        who = ("担当者{}人の出勤日数の合計".format(len(assignees)) if len(assignees) > 1
-               else "{}さんの出勤日数".format(assignees[0].display_name))
-        basis = "1日{}時間で計算".format(TASK_DAY_HOURS)
+        work = work_by_user(assignees, start, due).values()
+        workdays = sum(days for days, _hours in work)
+        capacity = round(sum(hours for _days, hours in work), 1)
+        who = ("担当者{}人の出勤時間の合計".format(len(assignees)) if len(assignees) > 1
+               else "{}さんの出勤時間".format(assignees[0].display_name))
+        basis = ("勤務表の記号の出勤・退勤の時刻で計算。時刻の無い日は1日{}時間".format(TASK_DAY_HOURS)
+                 if shift_times_configured() else "1日{}時間で計算".format(TASK_DAY_HOURS))
     else:
         workdays = sum(1 for i in range((due - start).days + 1) if is_business_day(start + timedelta(days=i)))
+        capacity = workdays * TASK_DAY_HOURS
         who = "営業日の数"
         reason = ("出勤表・年休を使わない環境" if not use_leaves
                   else "有効な担当者がいない" if chosen else "担当者が未選択")
         basis = "{}のため営業日・1日{}時間で計算".format(reason, TASK_DAY_HOURS)
-    capacity = workdays * TASK_DAY_HOURS
     if hours <= capacity:
         return None
     return ("規模（{}＝約{}時間）が、開始日〜期限の{}（{}日＝{}時間。{}）を超えています。"
@@ -20871,7 +20969,7 @@ def build_mail_task_draft(mail, use_ai):
 
 # ==== 15-5. 画面(タスクの Blueprint に足すルート) =================================================
 # GET  /tasks/recommend         担当者の推奨の表(HTML の断片を JSON で返す。登録・編集の画面の JavaScript から)
-# GET  /tasks/capacity          規模が期間の出勤日数を超えるかの案内(JSON。登録・編集の画面の JavaScript から)
+# GET  /tasks/capacity          規模が期間の出勤時間を超えるかの案内(JSON。登録・編集の画面の JavaScript から)
 # POST /tasks/draft-from-mail   メールのファイルからの下書き(JSON。登録の画面の JavaScript から)
 # どれもマネージャーだけ(タスクの登録・計画の項目の変更はマネージャーだけのため)。保存はしない。
 
@@ -20889,7 +20987,7 @@ def task_recommend():
 @tasks_bp.route("/capacity", endpoint="capacity")
 @login_required
 def task_capacity():
-    """規模が開始日〜期限の出勤日数を超えるかの案内(規模 scale・開始日 start_date・期限 due_date・担当者 assignee_ids)。"""
+    """規模が開始日〜期限の出勤時間を超えるかの案内(規模 scale・開始日 start_date・期限 due_date・担当者 assignee_ids)。"""
     if not current_user.is_manager:
         return jsonify(ok=False, message="マネージャーのみです。"), 403
     if request.args.get("status") == STATUS_DONE:
@@ -20964,8 +21062,9 @@ SHIFT_DAYS_MAX = 800              # 出勤日数を数える期間の日数の�
 _FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
 
 def shift_codes():
-    """記号の一覧 {記号: WorkShiftCode}(並び順)。"""
-    return {c.code: c for c in WorkShiftCode.query.order_by(WorkShiftCode.sort_order, WorkShiftCode.id).all()}
+    """記号の一覧 {記号: WorkShiftCode}(並び順。出勤・退勤の時刻〔WorkShiftCodeTime〕も一緒に読む)。"""
+    return {c.code: c for c in WorkShiftCode.query.options(selectinload(WorkShiftCode.time))
+            .order_by(WorkShiftCode.sort_order, WorkShiftCode.id).all()}
 
 def month_key(year, month):
     """勤務表の月の値(「YYYY-MM」)。"""
@@ -21014,6 +21113,55 @@ def day_kind(code, codes, day):
     if info is not None and info.kind in SHIFT_KIND_CHOICES:
         return info.kind
     return SHIFT_KIND_WORK if is_business_day(day) else SHIFT_KIND_OFF
+
+# ---- 出勤時間(勤務表の記号の出勤・退勤の時刻) ----
+# 出勤・臨時出勤の日の出勤時間は、その日の記号の時刻(WorkShiftCodeTime の実働 = 退勤 − 出勤 − 休憩)。時刻を設定して
+# いない記号の日と、記号の無い営業日は1日 TASK_DAY_HOURS 時間(以前の版と同じ)。休日・年休の記号の日は 0。
+# 年休の日は leave_workday_share の割合(全休 0・半休 0.5・時間休 1)を掛ける。
+# 使い道: 余力の分母(5-7 の monthly_capacity。今日から CAPACITY_DAYS 日の出勤時間)、担当者の推奨の期間中の出勤時間と
+# 規模の案内(15-2)。
+
+def day_work_hours(code, codes, day):
+    """その日の出勤時間(h。年休は数えない)。出勤・臨時出勤の日は記号の時刻、時刻の無い記号・記号の無い営業日は
+    TASK_DAY_HOURS、休みの日は 0。"""
+    if day_kind(code, codes, day) not in SHIFT_WORKING_KINDS:
+        return 0.0
+    info = codes.get(code) if code else None
+    if info is not None and info.time is not None:
+        return info.time.work_minutes / 60.0
+    return float(TASK_DAY_HOURS)
+
+def work_by_user(users, first, last):
+    """first〜last の人ごとの出勤 {ユーザーID: (出勤日数, 出勤時間 h)}。
+
+    出勤日数は勤務表で出勤・臨時出勤の日(記号の無い日は営業日)。年休の日は除き、半休は 0.5 日(15-2 の推奨と同じ)。
+    出勤時間は日ごとの day_work_hours に同じ割合を掛けた合計。
+    """
+    ids = [u.id for u in users]
+    if not ids or first > last:
+        return {}
+    shift_by_user = user_shift_map(ids)
+    codes = shift_codes()
+    day_codes = shift_day_codes({sh.id for sh in shift_by_user.values()}, first, last) if shift_by_user else {}
+    leave_on = {(lv.user_id, lv.leave_date): lv for lv in LeaveRequest.query.filter(
+        LeaveRequest.user_id.in_(ids), LeaveRequest.leave_date >= first, LeaveRequest.leave_date <= last)}
+    result = {}
+    for user in users:
+        shift = shift_by_user.get(user.id)
+        days, hours, day = 0, 0.0, first
+        while day <= last:
+            code = day_codes.get((shift.id, day)) if shift is not None else None
+            if day_kind(code, codes, day) in SHIFT_WORKING_KINDS:
+                share = leave_workday_share(leave_on.get((user.id, day)))
+                days += share
+                hours += share * day_work_hours(code, codes, day)
+            day += timedelta(days=1)
+        result[user.id] = (days, hours)
+    return result
+
+def shift_times_configured():
+    """出勤・退勤の時刻を設定した記号が1つでもあるか(案内の文を変えるため)。"""
+    return db.session.query(WorkShiftCodeTime.code_id).first() is not None
 
 def user_shift_map(user_ids):
     """ユーザーごとの勤務 {ユーザーID: WorkShift}(勤務の登録がある人だけ)。"""
@@ -21235,12 +21383,99 @@ def _ordered_shifts(active_only=False):
     query = WorkShift.query.filter_by(is_active=True) if active_only else WorkShift.query
     return sorted(query.all(), key=lambda s: (s.sort_order, s.name))
 
+# 記号の行の出勤・退勤の時刻の欄(画面の値。日は "-1"・"0"・"1"、時刻は「08:30」、休憩は分。未設定は空)
+_CODE_TIME_KEYS = ("start_day", "start_time", "end_day", "end_time", "break")
+
+def _blank_code_time():
+    return {"start_day": "0", "start_time": "", "end_day": "0", "end_time": "", "break": "", "work": ""}
+
 def _codes_version(rows):
-    """記号の一覧の控え(画面を開いた後のほかの保存を確かめる)。"""
-    return _value_digest(json.dumps([[r["code"], r["label"], r["kind"]] for r in rows], ensure_ascii=False))
+    """記号の一覧の控え(画面を開いた後のほかの保存を確かめる。出勤・退勤の時刻も含める)。"""
+    return _value_digest(json.dumps([[r["code"], r["label"], r["kind"]] + [str(r.get(k, "")) for k in _CODE_TIME_KEYS]
+                                     for r in rows], ensure_ascii=False))
 
 def _code_rows(codes):
-    return [{"code": c.code, "label": c.label, "kind": c.kind} for c in codes]
+    rows = []
+    for c in codes:
+        row = {"code": c.code, "label": c.label, "kind": c.kind}
+        row.update(_blank_code_time())
+        t = c.time
+        if t is not None:
+            row.update({"start_day": str(t.start_day), "start_time": "{:02d}:{:02d}".format(*divmod(t.start_minute, 60)),
+                        "end_day": str(t.end_day), "end_time": "{:02d}:{:02d}".format(*divmod(t.end_minute, 60)),
+                        "break": str(t.break_minutes or 0),
+                        "work": "{}h".format(_fmt_num(round(t.work_minutes / 60.0, 2)))})
+        rows.append(row)
+    return rows
+
+def _parse_clock(raw):
+    """時刻の入力(「8:30」「08:30」。全角も)を 0時からの分にする。空は ""(未入力)、読めない・範囲外は None。"""
+    value = unicodedata.normalize("NFKC", str(raw or "")).strip()
+    if not value:
+        return ""
+    match = re.match(r"^(\d{1,2}):(\d{2})(?::00)?$", value)
+    if not match:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if hour > 23 or minute > 59:
+        return None
+    return hour * 60 + minute
+
+def _posted_code_time(form, index, code, kind, errors):
+    """記号の行(index)の出勤・退勤の時刻と休憩を読む。戻り値: (画面の値, 保存する値〔(出勤の日, 出勤の分, 退勤の日,
+    退勤の分, 休憩の分)〕または None)。誤りは errors に足す。時刻は出勤・臨時出勤の種類の記号だけに設定できる。"""
+    shown = {"start_day": (form.get("start_day_{}".format(index)) or "0").strip(),
+             "start_time": (form.get("start_time_{}".format(index)) or "").strip()[:8],
+             "end_day": (form.get("end_day_{}".format(index)) or "0").strip(),
+             "end_time": (form.get("end_time_{}".format(index)) or "").strip()[:8],
+             "break": (form.get("break_{}".format(index)) or "").strip()[:8], "work": ""}
+    start, end = _parse_clock(shown["start_time"]), _parse_clock(shown["end_time"])
+    given = shown["start_time"] or shown["end_time"]
+    if not given:
+        if shown["break"] and shown["break"] not in ("0", "０"):
+            errors.append("記号「{}」の休憩は、出勤・退勤の時刻と一緒に入力してください。".format(code))
+        return shown, None
+    if kind not in SHIFT_WORKING_KINDS:
+        errors.append("記号「{}」は種類が「{}」のため、出勤・退勤の時刻は設定できません（時刻を空にしてください）。".format(code, kind))
+        return shown, None
+    days = {str(value): value for value, _label in SHIFT_TIME_DAYS}
+    if shown["start_day"] not in days or shown["end_day"] not in days:
+        errors.append("記号「{}」の出勤・退勤の日は、前日・当日・翌日から選んでください。".format(code))
+        return shown, None
+    if start is None or end is None:
+        errors.append("記号「{}」の出勤・退勤の時刻は「8:30」の形（0:00〜23:59）で入力してください。".format(code))
+        return shown, None
+    if start == "" or end == "":
+        errors.append("記号「{}」は、出勤と退勤の両方の時刻を入力してください。".format(code))
+        return shown, None
+    start_day, end_day = days[shown["start_day"]], days[shown["end_day"]]
+    span = (end_day * 1440 + end) - (start_day * 1440 + start)
+    if span <= 0:
+        errors.append("記号「{}」の退勤は、出勤より後にしてください（日をまたぐ夜勤は、退勤の日を「翌日」〔または出勤の日を"
+                      "「前日」〕にします）。".format(code))
+        return shown, None
+    if span > SHIFT_SPAN_MAX_MINUTES:
+        errors.append("記号「{}」の出勤から退勤までは、24時間以内にしてください。".format(code))
+        return shown, None
+    rest = to_int(shown["break"]) if shown["break"] else 0
+    if rest is None or rest >= span:
+        errors.append("記号「{}」の休憩は、0〜{}の分（整数）で入力してください。".format(code, span - 1))
+        return shown, None
+    return shown, (start_day, start, end_day, end, rest)
+
+def _apply_code_time(item, value):
+    """記号(WorkShiftCode)の出勤・退勤の時刻を value にする(None なら消す。commit は呼び出し側)。"""
+    if value is None:
+        if item.time is not None:
+            item.time = None   # delete-orphan で行を消す
+        return
+    if item.time is None:
+        item.time = WorkShiftCodeTime()
+    t = item.time
+    new = dict(zip(("start_day", "start_minute", "end_day", "end_minute", "break_minutes"), value))
+    for key, number in new.items():
+        if getattr(t, key) != number:
+            setattr(t, key, number)
 
 def shift_member_counts():
     """勤務ごとの有効なメンバーの数(すべての環境の合計。{勤務ID: 人数})。
@@ -21269,8 +21504,10 @@ def _render_shift_settings(code_rows=None):
     counts = shift_member_counts()
     saved = _code_rows(shift_codes().values())
     if code_rows is None:
-        code_rows = saved or [{"code": c, "label": l, "kind": k} for c, l, k in DEFAULT_SHIFT_CODES]
-        code_rows = code_rows + [{"code": "", "label": "", "kind": SHIFT_KIND_WORK}] * SHIFT_CODE_ROWS_EXTRA
+        code_rows = saved or [dict({"code": c, "label": l, "kind": k}, **_blank_code_time())
+                              for c, l, k in DEFAULT_SHIFT_CODES]
+        code_rows = code_rows + [dict({"code": "", "label": "", "kind": SHIFT_KIND_WORK}, **_blank_code_time())
+                                 for _ in range(SHIFT_CODE_ROWS_EXTRA)]
     posted_version = request.form.get("codes_version") if request.method == "POST" else None
     today = date.today()
     return render_template(
@@ -21278,6 +21515,7 @@ def _render_shift_settings(code_rows=None):
         code_rows=code_rows, codes_saved=bool(saved),
         codes_version=posted_version if posted_version is not None else _codes_version(saved),
         kinds=SHIFT_KIND_CHOICES, name_max=SHIFT_NAME_MAX, label_max=SHIFT_CODE_LABEL_MAX,
+        time_days=SHIFT_TIME_DAYS, working_kinds=SHIFT_WORKING_KINDS,
         this_month=month_key(today.year, today.month))
 
 @admin_bp.route("/shifts", endpoint="shifts")
@@ -21314,16 +21552,21 @@ def toggle_shift(shift_id):
 
 @admin_bp.route("/shifts/codes", methods=["POST"], endpoint="save_shift_codes")
 def save_shift_codes():
-    """勤務表の記号(1文字)・名前・種類の一覧を保存する。勤務表で使われている記号は消せない(名前と種類は変えられる)。"""
+    """勤務表の記号(1文字)・名前・種類と、出勤・退勤の時刻(出勤・臨時出勤の種類だけ)の一覧を保存する。
+    勤務表で使われている記号は消せない(名前・種類・時刻は変えられる)。"""
     count = min(to_int(request.form.get("rows")) or 0, SHIFT_CODES_MAX + SHIFT_CODE_ROWS_EXTRA * 2)
     posted, rows, errors = [], [], []
     for index in range(count):
         code = (request.form.get("code_{}".format(index)) or "").strip()
         label = (request.form.get("label_{}".format(index)) or "").strip()
         kind = request.form.get("kind_{}".format(index)) or SHIFT_KIND_WORK
-        posted.append({"code": code, "label": label, "kind": kind})
+        row = {"code": code, "label": label, "kind": kind}
+        posted.append(row)
         if not code and not label:
+            row.update(_blank_code_time())
             continue
+        shown, time_value = _posted_code_time(request.form, index, _one_line(code, 10) or "（空）", kind, errors)
+        row.update(shown)
         if len(code) != 1 or code in SHIFT_BLANK_MARKS or code in SHIFT_SEPARATORS or CONTROL_CHARS.search(code):
             errors.append("記号は1文字で入力してください（「-」「_」・区切りの記号・空白は使えません）: 「{}」".format(
                 _one_line(code, 10)))
@@ -21336,7 +21579,7 @@ def save_shift_codes():
         elif any(r["code"] == code for r in rows):
             errors.append("記号「{}」が2回入力されています。".format(code))
         else:
-            rows.append({"code": code, "label": label, "kind": kind})
+            rows.append({"code": code, "label": label, "kind": kind, "time": time_value})
     if len(rows) > SHIFT_CODES_MAX:
         errors.append("記号は{}個までです。".format(SHIFT_CODES_MAX))
     lock_for_write()  # 確かめてから保存するまでの間に、ほかの保存・勤務表の入力が入らないように
@@ -21360,11 +21603,13 @@ def save_shift_codes():
     for index, row in enumerate(rows):
         item = by_code.pop(row["code"], None)
         if item is None:
-            db.session.add(WorkShiftCode(code=row["code"], label=row["label"], kind=row["kind"], sort_order=index))
+            item = WorkShiftCode(code=row["code"], label=row["label"], kind=row["kind"], sort_order=index)
+            db.session.add(item)
         else:
             item.label, item.kind, item.sort_order = row["label"], row["kind"], index
+        _apply_code_time(item, row["time"])
     for item in by_code.values():
-        db.session.delete(item)
+        db.session.delete(item)   # 出勤・退勤の時刻の行も消える(cascade)
     if not commit_or_conflict():
         return redirect(url_for("admin.shifts"))
     return flash_redirect("勤務表の記号を保存しました（{}個）。".format(len(rows)), "success", url_for("admin.shifts"))

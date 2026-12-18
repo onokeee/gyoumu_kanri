@@ -1449,7 +1449,7 @@
         </div>
       </div>
       {% if can_plan %}
-      {# 規模が開始日〜期限の出勤日数を超えるときの案内(app.py の 15-2。JavaScript が有効なときは入力を変えるたびに確かめる) #}
+      {# 規模が開始日〜期限の出勤時間を超えるときの案内(app.py の 15-2。JavaScript が有効なときは入力を変えるたびに確かめる) #}
       <div id="capacity-alert" class="alert alert-warning small py-2{% if not capacity %} d-none{% endif %}" role="alert"><i class="bi bi-exclamation-triangle"></i> <span id="capacity-text">{{ capacity or '' }}</span></div>
       {% endif %}
 
@@ -1602,7 +1602,7 @@
   {%- if rec.requirements %} ／ 必要スキル: {% for r in rec.requirements %}{{ r.skill.name }}（Lv{{ r.need }}）{% if not loop.last %}、{% endif %}{% endfor %}{% endif %}
   ／ {% if rec.scale_label %}規模: {{ rec.scale_label }}（このタスクの負荷 約{{ rec.task_h }}h/月）{% else %}<span class="text-muted">規模が未設定のため、このタスクの負荷は足していません</span>{% endif %}
   ／ 推奨 {{ rec.recommended }}名
-  <i class="bi bi-info-circle text-muted" title="推奨: {% if rec.use_leaves %}期間中に休みが無く出勤日があり、{% endif %}{% if rec.use_skills %}必要スキルを満たし、{% endif %}担当しても負荷が{{ rec.load_full }}h/月以下の人（{{ 'スキル管理の対象のメンバー' if rec.use_skills else '有効なメンバー' }}）。負荷は未完了のタスク{% if rec.use_routine %}と定型業務{% endif %}の月の工数（このタスクを除く）。"></i>
+  <i class="bi bi-info-circle text-muted" title="推奨: {% if rec.use_leaves %}期間中に休みが無く出勤日があり、{% endif %}{% if rec.use_skills %}必要スキルを満たし、{% endif %}担当しても負荷がその人の月の出勤時間以下の人（{{ 'スキル管理の対象のメンバー' if rec.use_skills else '有効なメンバー' }}）。負荷は未完了のタスク{% if rec.use_routine %}と定型業務{% endif %}の月の工数（このタスクを除く）。月の出勤時間は、{{ rec.capacity_basis }}。{% if rec.counts_workdays %}期間中の出勤時間は、勤務表の記号の出勤・退勤の時刻から（時刻の無い日は1日8時間）。{% endif %}"></i>
 </div>
 <div class="table-responsive position-relative">
   <table class="table table-sm align-middle mb-1 recommend-table">
@@ -1612,7 +1612,7 @@
         <th scope="col">メンバー</th>
         {% if rec.requirements %}<th scope="col">必要スキル（到達度/必要）</th>{% endif %}
         {% if rec.use_leaves %}<th scope="col">期間中の休み</th>{% endif %}
-        {% if rec.counts_workdays %}<th scope="col" class="text-end">出勤日数</th>{% endif %}
+        {% if rec.counts_workdays %}<th scope="col" class="text-end text-nowrap">出勤日数<div class="small fw-normal">（時間）</div></th>{% endif %}
         <th scope="col" class="text-end text-nowrap">負荷（h/月）</th>
         <th scope="col" class="text-end text-nowrap">{% if rec.scale_label %}担当した後{% else %}余力{% endif %}</th>
         <th scope="col"><span class="visually-hidden">操作</span></th>
@@ -1628,10 +1628,10 @@
         {% endif %}
         {% if rec.use_leaves %}<td class="small">{% if row.leaves %}{{ row.leaves|join('、') }}{% if row.more_leaves %} ほか{{ row.more_leaves }}日{% endif %}{% elif rec.period %}なし{% else %}―{% endif %}
           {%- if row.hourly_leaves %}<div class="text-muted">時間休: {{ row.hourly_leaves|join('、') }}{% if row.more_hourly %} ほか{{ row.more_hourly }}日{% endif %}</div>{% endif %}</td>{% endif %}
-        {% if rec.counts_workdays %}<td class="text-end text-nowrap">{{ row.workdays }}日</td>{% endif %}
+        {% if rec.counts_workdays %}<td class="text-end text-nowrap">{{ row.workdays }}日<div class="small text-muted">{{ row.workhours }}h</div></td>{% endif %}
         <td class="text-end text-nowrap">{{ row.load_h }}h <span class="badge text-bg-{{ row.load_level.color }}">{{ row.load_level.label }}</span><div class="small text-muted">担当中 {{ row.open_tasks }}件</div></td>
         <td class="text-end text-nowrap">{% if rec.scale_label %}{{ row.after_h }}h <span class="badge text-bg-{{ row.after_level.color }}">{{ row.after_level.label }}</span>{% endif %}
-          <div class="small {{ 'text-danger' if row.overload else 'text-muted' }}">{% if row.overload %}{{ row.spare_h }}h 超過{% else %}余力 {{ row.spare_h }}h{% endif %}</div></td>
+          <div class="small {{ 'text-danger' if row.overload else 'text-muted' }}" title="月の出勤時間 {{ row.capacity_h }}h に対して">{% if row.overload %}{{ row.spare_h }}h 超過{% else %}余力 {{ row.spare_h }}h{% endif %}<span class="text-muted">／出勤 {{ row.capacity_h }}h</span></div></td>
         <td class="text-end"><button type="button" class="btn btn-sm btn-outline-primary text-nowrap d-none" data-assign="{{ row.user.id }}" data-name="{{ row.user.display_name }}">担当にする</button></td>
       </tr>
       {% endfor %}
@@ -2516,7 +2516,7 @@
   </div>
 </div>
 <div class="small text-muted mt-2 d-flex flex-wrap gap-3">
-  {% for c in roster.codes %}<span><span class="roster-legend roster-kind-{{ kind_css.get(c.kind, 'none') }}">{{ c.code }}</span> {{ c.label }}</span>{% endfor %}
+  {% for c in roster.codes %}<span><span class="roster-legend roster-kind-{{ kind_css.get(c.kind, 'none') }}">{{ c.code }}</span> {{ c.label }}{% if c.time_label %}<span class="text-muted">（{{ c.time_label }}）</span>{% endif %}</span>{% endfor %}
   <span><span class="roster-leave roster-leave-full">{{ leave_marks['全休'] }}</span> 年休（全休）</span>
   <span><span class="roster-leave roster-leave-half">{{ leave_marks['午前半休'] }}</span> 午前半休 <span class="roster-leave roster-leave-half">{{ leave_marks['午後半休'] }}</span> 午後半休</span>
   <span><span class="roster-leave roster-leave-hour">{{ leave_marks['午前時間休'] }}</span> 午前時間休 <span class="roster-leave roster-leave-hour">{{ leave_marks['午後時間休'] }}</span> 午後時間休</span>
@@ -3762,7 +3762,7 @@
 <div class="card shadow-sm mt-4">
   <div class="card-header bg-white d-flex justify-content-between align-items-center flex-wrap gap-2">
     <span class="fw-bold"><i class="bi bi-speedometer2"></i> ヒト別 負荷・案件状況
-      <i class="bi bi-info-circle text-muted" title="フルタイム{{ load_full }}h/月が基準（低 &lt;{{ (load_full/2)|int }}・中 &lt;{{ load_full }}・高 ≥{{ load_full }}）。余力＝{{ load_full }}h/月−合計。{% if not feature_enabled('tasks') %}定型・定期業務の月間工数の合計です{% else %}タスクの規模を期間で月あたりにならした工数{% if feature_enabled('routine') %}と、定型業務の月間工数{% endif %}の合計です{% endif %}（複数担当は均等割り）。{% if feature_enabled('tasks') %}合計の行の件数・期限超過は、有効な担当者がいるタスクの数（複数担当も1件。未割当・担当者が全員無効化のタスクは含みません）。{% endif %}"></i></span>
+      <i class="bi bi-info-circle text-muted" title="出勤時間（h/月）は、{{ capacity_basis }}。負荷はその人の出勤時間が基準（低 &lt;半分・中 &lt;出勤時間・高 ≥出勤時間）。余力＝出勤時間−合計。{% if not feature_enabled('tasks') %}定型・定期業務の月間工数の合計です{% else %}タスクの規模を期間で月あたりにならした工数{% if feature_enabled('routine') %}と、定型業務の月間工数{% endif %}の合計です{% endif %}（複数担当は均等割り）。{% if feature_enabled('tasks') %}合計の行の件数・期限超過は、有効な担当者がいるタスクの数（複数担当も1件。未割当・担当者が全員無効化のタスクは含みません）。{% endif %}"></i></span>
     <span class="small text-muted">月間の目安工数{{ '（タスク＋定型業務を合算）' if feature_enabled('tasks') and feature_enabled('routine') else ('（タスク）' if feature_enabled('tasks') else '（定型業務）') }}</span>
   </div>
   <div class="table-responsive">
@@ -3781,7 +3781,8 @@
           <th class="text-nowrap" data-type="num">定型<br>(h/月)</th>
           {%- endif %}
           <th class="text-nowrap" data-type="num">合計<br>(h/月)</th>
-          <th class="text-nowrap" data-type="num">余力<br>(対160h)</th>
+          <th class="text-nowrap" data-type="num">出勤時間<br>(h/月)</th>
+          <th class="text-nowrap" data-type="num">余力<br>(h/月)</th>
           <th class="text-nowrap" data-type="num" style="min-width:130px;">負荷</th>
         </tr>
       </thead>
@@ -3800,6 +3801,7 @@
           <td data-sort="{{ r.routine_h }}">{{ r.routine_h }}</td>
           {%- endif %}
           <td class="fw-bold" data-sort="{{ r.total_h }}">{{ r.total_h }}</td>
+          <td data-sort="{{ r.capacity_h }}">{{ r.capacity_h }}</td>
           <td class="fw-bold {% if r.spare < 0 %}text-danger{% else %}text-success{% endif %}" data-sort="{{ r.spare }}">
             {{ r.spare }}{% if r.spare < 0 %}<br><span class="small">超過</span>{% endif %}
           </td>
@@ -3813,7 +3815,7 @@
           </td>
         </tr>
         {% else %}
-        <tr><td colspan="{{ 4 + (5 if feature_enabled('tasks') else 0) + (1 if feature_enabled('routine') else 0) }}" class="text-muted py-3">対象者がいません。</td></tr>
+        <tr><td colspan="{{ 5 + (5 if feature_enabled('tasks') else 0) + (1 if feature_enabled('routine') else 0) }}" class="text-muted py-3">対象者がいません。</td></tr>
         {% endfor %}
       </tbody>
       {% if workload_rows %}
@@ -3829,6 +3831,7 @@
           <td>{{ workload_totals.routine_h }}</td>
           {%- endif %}
           <td>{{ workload_totals.total_h }}</td>
+          <td>{{ workload_totals.capacity_h }}</td>
           <td class="{% if workload_totals.spare < 0 %}text-danger{% else %}text-success{% endif %}">{{ workload_totals.spare }}</td>
           <td></td>
         </tr>
@@ -5926,33 +5929,50 @@
 
 <div class="card shadow-sm mb-4">
   <div class="card-header bg-white fw-bold">勤務表の記号
-    <i class="bi bi-info-circle text-muted" title="種類は出勤表の色と担当者の推奨に使います（出勤・臨時出勤＝出勤の日、休日＝休み、年休＝休み〔推奨では、その日を含む期間は対応できない〕）。"></i></div>
+    <i class="bi bi-info-circle text-muted" title="種類は出勤表の色と担当者の推奨に使います（出勤・臨時出勤＝出勤の日、休日＝休み、年休＝休み〔推奨では、その日を含む期間は対応できない〕）。出勤・退勤の時刻と休憩から出した出勤時間は、余力の分母（マネージャーダッシュボード）・担当者の推奨・規模の案内に使います。"></i></div>
   <div class="card-body">
     {% if not codes_saved %}<p class="small text-muted"><strong>まだ保存していません。</strong>例の名前を勤務表の凡例に合わせて「記号を保存」を押してください。</p>{% endif %}
     <form method="post" action="{{ url_for('admin.save_shift_codes') }}">
       <input type="hidden" name="codes_version" value="{{ codes_version }}">
       <input type="hidden" name="rows" value="{{ code_rows|length }}">
       <div class="table-responsive">
-        <table class="table table-sm align-middle mb-2" style="max-width:640px;">
+        <table class="table table-sm align-middle mb-2 shift-code-table">
           <thead class="table-light">
-            <tr><th scope="col" style="width:5em;">記号</th><th scope="col">名前</th><th scope="col" style="width:9em;">種類</th></tr>
+            <tr><th scope="col" style="width:4.5em;">記号</th><th scope="col" style="min-width:10em;">名前</th><th scope="col" style="width:8.5em;">種類</th>
+              <th scope="col" class="text-nowrap">出勤 <i class="bi bi-info-circle text-muted" title="勤務表でこの記号を付けた日に対して、前日・当日・翌日と時刻を選びます（例: 夜勤は 当日 22:00〜翌日 6:00、または 前日 22:00〜当日 6:00）。出勤・臨時出勤の種類の記号だけ設定できます。空のときは1日8時間として数えます。"></i></th>
+              <th scope="col" class="text-nowrap">退勤</th>
+              <th scope="col" class="text-nowrap">休憩（分）</th>
+              <th scope="col" class="text-nowrap text-end">実働</th></tr>
           </thead>
           <tbody>
             {% for r in code_rows %}
+            {% set i = loop.index0 %}
             <tr>
-              <td><input type="text" name="code_{{ loop.index0 }}" value="{{ r.code }}" maxlength="1" class="form-control form-control-sm text-center" aria-label="記号"></td>
-              <td><input type="text" name="label_{{ loop.index0 }}" value="{{ r.label }}" maxlength="{{ label_max }}" class="form-control form-control-sm" aria-label="名前"></td>
+              <td><input type="text" name="code_{{ i }}" value="{{ r.code }}" maxlength="1" class="form-control form-control-sm text-center" aria-label="記号"></td>
+              <td><input type="text" name="label_{{ i }}" value="{{ r.label }}" maxlength="{{ label_max }}" class="form-control form-control-sm" aria-label="名前"></td>
               <td>
-                <select name="kind_{{ loop.index0 }}" class="form-select form-select-sm" aria-label="種類">
+                <select name="kind_{{ i }}" class="form-select form-select-sm" aria-label="種類">
                   {% for k in kinds %}<option value="{{ k }}" {% if r.kind == k %}selected{% endif %}>{{ k }}</option>{% endfor %}
                 </select>
               </td>
+              {% for side, side_label in (("start", "出勤"), ("end", "退勤")) %}
+              <td>
+                <div class="d-flex gap-1">
+                  <select name="{{ side }}_day_{{ i }}" class="form-select form-select-sm shift-time-day" aria-label="{{ side_label }}の日">
+                    {% for value, day_label in time_days %}<option value="{{ value }}" {% if (r[side ~ '_day']|string) == (value|string) %}selected{% endif %}>{{ day_label }}</option>{% endfor %}
+                  </select>
+                  <input type="time" name="{{ side }}_time_{{ i }}" value="{{ r[side ~ '_time'] }}" class="form-control form-control-sm shift-time" aria-label="{{ side_label }}の時刻">
+                </div>
+              </td>
+              {% endfor %}
+              <td><input type="number" name="break_{{ i }}" value="{{ r['break'] }}" min="0" max="1439" step="1" class="form-control form-control-sm shift-break" aria-label="休憩（分）"></td>
+              <td class="text-end text-nowrap small text-muted">{{ r.work }}</td>
             </tr>
             {% endfor %}
           </tbody>
         </table>
       </div>
-      <div class="small text-muted mb-2">記号と名前を空にした行は消します（空の行は保存すると増えます）。</div>
+      <div class="small text-muted mb-2">記号と名前を空にした行は消します（空の行は保存すると増えます）。出勤・退勤の時刻は、出勤・臨時出勤の種類の記号だけに設定できます（休日・年休の記号は空にします）。実働＝退勤−出勤−休憩（保存した後に表示）。</div>
       <button class="btn btn-primary btn-sm"><i class="bi bi-check-lg"></i> 記号を保存</button>
     </form>
   </div>
@@ -6062,7 +6082,7 @@
   </div>
   {% if codes %}
   <div class="small text-muted mt-2 d-flex flex-wrap gap-3">
-    {% for c in codes %}<span><span class="roster-legend roster-kind-{{ kind_css.get(c.kind, 'none') }}">{{ c.code }}</span> {{ c.label }}（{{ c.kind }}）</span>{% endfor %}
+    {% for c in codes %}<span><span class="roster-legend roster-kind-{{ kind_css.get(c.kind, 'none') }}">{{ c.code }}</span> {{ c.label }}（{{ c.kind }}{% if c.time_label %}・{{ c.time_label }}{% endif %}）</span>{% endfor %}
   </div>
   {% endif %}
   <div class="d-flex gap-2 mt-3">
@@ -6604,6 +6624,9 @@ a:hover {
     opacity: 0.6;
   }
 }
+.shift-code-table .shift-time-day { width: 5.2em; }
+.shift-code-table .shift-time { width: 7.2em; }
+.shift-code-table .shift-break { width: 5.5em; }
 .roster-legend {
   display: inline-block;
   min-width: 1.3rem;
