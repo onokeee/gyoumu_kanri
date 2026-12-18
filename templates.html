@@ -1462,7 +1462,8 @@
               <input class="form-check-input" type="checkbox" name="assignee_ids" value="{{ u.form_key }}"
                      id="asg{{ u.id }}" {% if u.id in selected_assignees %}checked{% endif %}
                      {% if not can_plan %}disabled{% endif %}>
-              <label class="form-check-label small" for="asg{{ u.id }}">{{ u.display_name }}{% if not u.is_active %} <span class="text-muted">［無効］</span>{% endif %}</label>
+              <label class="form-check-label small" for="asg{{ u.id }}">{{ u.display_name }}{% if not u.is_active %} <span class="text-muted">［無効］</span>{% endif %}
+                {%- if assignee_shifts[u.id] %} <span class="badge rounded-pill text-bg-light border fw-normal" title="勤務">{{ assignee_shifts[u.id] }}</span>{% endif %}</label>
             </div>
           </div>
           {% endfor %}
@@ -1474,7 +1475,16 @@
       <div class="mb-3">
         <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-1">
           <div class="form-label mb-0"><i class="bi bi-person-check"></i> 推奨の担当者（{% if feature_enabled('skills') and feature_enabled('leaves') %}スキルと出勤表から{% elif feature_enabled('skills') %}スキルと負荷から{% elif feature_enabled('leaves') %}出勤表と負荷から{% else %}負荷から{% endif %}）</div>
-          <button type="submit" name="recommend" value="1" formnovalidate class="btn btn-sm btn-outline-secondary" id="recommend-button">推奨の担当者を表示</button>
+          <div class="d-flex align-items-center flex-wrap gap-3">
+            {% if rec.use_skills %}
+            {# 育成を考慮(app.py の 15-2。必要スキルに少し届かない人を先に出す)。JavaScript は切り替えをこのブラウザに覚える #}
+            <div class="form-check form-switch mb-0">
+              <input class="form-check-input" type="checkbox" role="switch" name="recommend_growth" value="1" id="recommend-growth"{% if rec.growth %} checked{% endif %}>
+              <label class="form-check-label small" for="recommend-growth"><i class="bi bi-mortarboard"></i> 育成を考慮</label>
+            </div>
+            {% endif %}
+            <button type="submit" name="recommend" value="1" formnovalidate class="btn btn-sm btn-outline-secondary" id="recommend-button">推奨の担当者を表示</button>
+          </div>
         </div>
         <div id="recommend-panel" class="border rounded p-2">
           {% include "tasks/_recommend.html" %}
@@ -1599,11 +1609,19 @@
 {% else %}
 <div class="small mb-1">
   {% if rec.period %}期間: {{ rec.period_label }}{% elif rec.dates_reversed %}<span class="text-danger">開始日が期限より後のため、休みは確かめていません。</span>{% else %}<span class="text-muted">開始日・期限が無いため、休みは確かめていません。</span>{% endif %}
-  {%- if rec.requirements %} ／ 必要スキル: {% for r in rec.requirements %}{{ r.skill.name }}（Lv{{ r.need }}）{% if not loop.last %}、{% endif %}{% endfor %}{% endif %}
+  {%- if rec.requirements %} ／ 必要スキル: {% for r in rec.requirements %}{{ r.skill.name }}（Lv{{ r.need }}{% if rec.growth %}・満たす人 {{ r.holders }}名{% endif %}）{% if not loop.last %}、{% endif %}{% endfor %}{% endif %}
   ／ {% if rec.scale_label %}規模: {{ rec.scale_label }}（このタスクの負荷 約{{ rec.task_h }}h/月）{% else %}<span class="text-muted">規模が未設定のため、このタスクの負荷は足していません</span>{% endif %}
-  ／ 推奨 {{ rec.recommended }}名
+  ／ 推奨 {{ rec.recommended }}名{% if rec.growth %}・育成の候補 {{ rec.growth_count }}名{% endif %}
   <i class="bi bi-info-circle text-muted" title="推奨: {% if rec.use_leaves %}期間中に休みが無く出勤日があり、{% endif %}{% if rec.use_skills %}必要スキルを満たし、{% endif %}担当しても負荷がその人の月の出勤時間以下の人（{{ 'スキル管理の対象のメンバー' if rec.use_skills else '有効なメンバー' }}）。負荷は未完了のタスク{% if rec.use_routine %}と定型業務{% endif %}の月の工数（このタスクを除く）。月の出勤時間は、{{ rec.capacity_basis }}。{% if rec.counts_workdays %}期間中の出勤時間は、勤務表の記号の出勤・退勤の時刻から（時刻の無い日は1日8時間）。{% endif %}"></i>
 </div>
+{%- if rec.growth %}
+<div class="small mb-1 text-muted"><i class="bi bi-mortarboard"></i> 育成を考慮:
+  {% if not rec.requirements %}必要スキルを選ぶと、育成の候補（必要スキルに少し届かない人）を先に出します。
+  {%- elif rec.ai_has_result %}スキルマップのAIの分析（{{ rec.ai_generated_at }}）の「次に伸ばすこと」に挙がったスキル（<i class="bi bi-stars text-warning"></i>）がある人を優先しています。
+  {%- else %}スキルマップのAIの分析の結果が無いため、到達度の差だけで選んでいます（スキルマップの「AIで分析」で「次に伸ばすこと」を作ると、それを優先します）。{% endif %}
+  <i class="bi bi-info-circle" title="育成の候補: 届かない必要スキルが、どれも必要レベルの1つ下まで（AIの「次に伸ばすこと」に挙がったスキルは2つ下まで）で、期間中に休みが無く出勤日があり、担当しても負荷が月の出勤時間以下の人。指導役の候補: 必要スキルを満たし期間中に休みが無い人から1人（届かないスキルで Lv3〔教えることができる〕の人を優先）。並び: 育成の候補 → 推奨 → ほか。"></i>
+</div>
+{%- endif %}
 <div class="table-responsive position-relative">
   <table class="table table-sm align-middle mb-1 recommend-table">
     <thead class="table-light">
@@ -1620,11 +1638,11 @@
     </thead>
     <tbody>
       {% for row in rec.rows %}
-      <tr class="{% if not row.recommended %}recommend-muted{% endif %}">
-        <td class="text-nowrap">{% if row.recommended %}<span class="badge bg-success">推奨</span>{% elif row.has_leave %}<span class="badge bg-secondary">休みあり</span>{% elif row.no_workday %}<span class="badge bg-secondary">出勤なし</span>{% elif row.overload %}<span class="badge bg-secondary">負荷超過</span>{% endif %}</td>
+      <tr class="{% if not row.recommended and not row.growth %}recommend-muted{% endif %}{% if rec.growth and rec.requirements and (row.ai_skills or row.growth or row.gap_too_big) %} recommend-has-sub{% endif %}">
+        <td class="text-nowrap">{% if row.growth %}<span class="badge text-bg-warning">育成</span>{% elif row.recommended %}<span class="badge bg-success">推奨</span>{% elif row.has_leave %}<span class="badge bg-secondary">休みあり</span>{% elif row.no_workday %}<span class="badge bg-secondary">出勤なし</span>{% elif row.overload %}<span class="badge bg-secondary">負荷超過</span>{% endif %}</td>
         <td class="text-nowrap">{{ row.user.display_name }}{% if row.shift %}<div class="small text-muted">{{ row.shift.name }}</div>{% endif %}</td>
         {% if rec.requirements %}
-        <td>{% for d in row.detail %}<span class="badge {{ 'text-bg-primary' if d.ok else 'text-bg-danger' }} me-1" title="{{ d.skill.name }}: 到達度 Lv{{ d.have }}（{{ d.have_label }}）／必要 Lv{{ d.need }}">{{ d.skill.name }} {{ d.have }}/{{ d.need }}</span>{% endfor %}</td>
+        <td>{% for d in row.detail %}<span class="badge {{ 'text-bg-primary' if d.ok else ('text-bg-warning' if row.growth else 'text-bg-danger') }} me-1" title="{{ d.skill.name }}: 到達度 Lv{{ d.have }}（{{ d.have_label }}）／必要 Lv{{ d.need }}{% if d.ai %}（AIの「次に伸ばすこと」）{% endif %}">{{ d.skill.name }}{% if d.ai %} <i class="bi bi-stars"></i>{% endif %} {{ d.have }}/{{ d.need }}</span>{% endfor %}</td>
         {% endif %}
         {% if rec.use_leaves %}<td class="small">{% if row.leaves %}{{ row.leaves|join('、') }}{% if row.more_leaves %} ほか{{ row.more_leaves }}日{% endif %}{% elif rec.period %}なし{% else %}―{% endif %}
           {%- if row.hourly_leaves %}<div class="text-muted">時間休: {{ row.hourly_leaves|join('、') }}{% if row.more_hourly %} ほか{{ row.more_hourly }}日{% endif %}</div>{% endif %}</td>{% endif %}
@@ -1634,6 +1652,22 @@
           <div class="small {{ 'text-danger' if row.overload else 'text-muted' }}" title="月の出勤時間 {{ row.capacity_h }}h に対して">{% if row.overload %}{{ row.spare_h }}h 超過{% else %}余力 {{ row.spare_h }}h{% endif %}<span class="text-muted">／出勤 {{ row.capacity_h }}h</span></div></td>
         <td class="text-end"><button type="button" class="btn btn-sm btn-outline-primary text-nowrap d-none" data-assign="{{ row.user.id }}" data-name="{{ row.user.display_name }}">担当にする</button></td>
       </tr>
+      {%- if rec.growth and rec.requirements and (row.ai_skills or row.growth or row.gap_too_big) %}
+      {# 育成を考慮: AI の「次に伸ばすこと」・指導役の候補(メンバーの行の下に1行) #}
+      <tr class="recommend-sub{% if not row.recommended and not row.growth %} recommend-muted{% endif %}">
+        <td></td>
+        <td colspan="{{ 5 + (1 if rec.use_leaves else 0) + (1 if rec.counts_workdays else 0) }}" class="small">
+          <div class="d-flex flex-wrap align-items-center column-gap-3 row-gap-1">
+            {%- if row.ai_skills %}<span><i class="bi bi-stars text-warning"></i> AIの「次に伸ばすこと」: {{ row.ai_skills|join('、') }}</span>{% endif %}
+            {%- if row.guide %}<span><i class="bi bi-person-video3"></i> 指導役の候補: {{ row.guide.user.display_name }}{% if row.guide.shift %}（{{ row.guide.shift.name }}）{% endif %}
+              <span class="text-muted">{% for g in row.guide.skills %}{{ g.name }} Lv{{ g.have }}{% if not loop.last %}、{% endif %}{% endfor %}</span>{% if row.guide.overload %} <span class="text-danger">負荷超過</span>{% endif %}</span>
+            <button type="button" class="btn btn-sm btn-outline-primary text-nowrap d-none py-0" data-assign="{{ row.guide.user.id }}" data-name="{{ row.guide.user.display_name }}" data-label-off="指導役も担当にする" data-label-on="指導役を選択中">指導役も担当にする</button>
+            {%- elif row.growth %}<span class="text-muted">指導役の候補なし（必要スキルを満たし、期間中に休みが無い人がいません）</span>{% endif %}
+            {%- if row.gap_too_big %}<span class="text-muted">必要レベルとの差が大きいため、育成の候補にしていません</span>{% endif %}
+          </div>
+        </td>
+      </tr>
+      {%- endif %}
       {% endfor %}
     </tbody>
   </table>
@@ -2099,7 +2133,8 @@
             <div class="form-check">
               <input class="form-check-input" type="checkbox" name="assignee_ids" value="{{ u.form_key }}"
                      id="rasg{{ u.id }}" {% if u.id in selected_assignees %}checked{% endif %}>
-              <label class="form-check-label small" for="rasg{{ u.id }}">{{ u.display_name }}{% if not u.is_active %} <span class="text-muted">［無効］</span>{% endif %}</label>
+              <label class="form-check-label small" for="rasg{{ u.id }}">{{ u.display_name }}{% if not u.is_active %} <span class="text-muted">［無効］</span>{% endif %}
+                {%- if assignee_shifts[u.id] %} <span class="badge rounded-pill text-bg-light border fw-normal" title="勤務">{{ assignee_shifts[u.id] }}</span>{% endif %}</label>
             </div>
           </div>
           {% endfor %}
@@ -3432,7 +3467,8 @@
                 {% for m in an.result.members %}
                 <tr>
                   <td class="text-nowrap"><a href="{{ url_for('skills.member', user_id=m.user_id) }}">{{ m.name }}</a></td>
-                  {% for key, label in ai.member_keys %}<td>{% for item in m[key] %}<div>・{{ item }}</div>{% endfor %}</td>{% endfor %}
+                  {% for key, label in ai.member_keys %}<td>{% for item in m[key] %}<div>・{{ item }}</div>{% endfor %}
+                    {%- if key == 'next' and m.next_skills %}<div>{% for sid in m.next_skills %}{% if ai.skill_names[sid] %}<span class="badge rounded-pill text-bg-warning fw-normal me-1" title="次に伸ばすスキル（タスクの担当者の推奨の「育成を考慮」で使います）">{{ ai.skill_names[sid] }}</span>{% endif %}{% endfor %}</div>{% endif %}</td>{% endfor %}
                 </tr>
                 {% endfor %}
               </tbody>
@@ -6460,6 +6496,13 @@ a:hover {
   --bs-table-color: var(--bs-secondary-color);
   color: var(--bs-secondary-color);
 }
+/* 育成を考慮: メンバーの行の下の行(AI の「次に伸ばすこと」・指導役の候補)。2つの行を1つに見せる */
+.recommend-table tr.recommend-has-sub > * {
+  border-bottom-width: 0;
+}
+.recommend-table tr.recommend-sub > td {
+  padding-top: 0;
+}
 .recommend-panel-stale {
   opacity: 0.5;
 }
@@ -6836,8 +6879,10 @@ a:hover {
 {#=== static/js/task-form.js ===#}
 /* タスクの登録・編集の画面(tasks/form.html。マネージャー)用(app.py の 15 章)。
  *
- * ・推奨の担当者: 必要スキル(req_skill_<スキルID>)・開始日・期限・規模を変えるたびに、GET /tasks/recommend で表を作り直す
- *   (少し待ってから。続けて変えたときは最後の1回だけ使う)。表の「担当にする」は担当者のチェックを付け外しする。
+ * ・推奨の担当者: 必要スキル(req_skill_<スキルID>)・開始日・期限・規模・「育成を考慮」を変えるたびに、GET /tasks/recommend
+ *   で表を作り直す(少し待ってから。続けて変えたときは最後の1回だけ使う)。表の「担当にする」(育成の候補の
+ *   「指導役も担当にする」も)は担当者のチェックを付け外しする。「育成を考慮」の切り替えはこのブラウザに覚える
+ *   (localStorage。次に画面を開いたときも同じ方で表示する)。
  *   JavaScript が無効なときは「推奨の担当者を表示」のボタン(入力を残したまま画面を表示し直す。保存しない)。
  * ・必要スキル: 選んだスキルを見出し(summary)に出す。
  * ・規模の案内: 規模・開始日・期限・担当者を変えるたびに、GET /tasks/capacity で、規模が期間の出勤日数を超えるかを
@@ -6904,7 +6949,8 @@ a:hover {
       }
       var name = button.getAttribute("data-name") || "";
       button.classList.remove("d-none");
-      button.textContent = box.checked ? "選択中" : "担当にする";
+      button.textContent = box.checked ? (button.getAttribute("data-label-on") || "選択中")
+        : (button.getAttribute("data-label-off") || "担当にする");
       button.setAttribute("aria-label", box.checked ? name + "を担当から外す" : name + "を担当にする");
       button.classList.toggle("btn-outline-primary", !box.checked);
       button.classList.toggle("btn-primary", box.checked);
@@ -6935,6 +6981,8 @@ a:hover {
       });
       var taskId = form.getAttribute("data-task-id");
       if (taskId) params.append("task", taskId);
+      var growthBox = byId("recommend-growth");
+      if (growthBox && growthBox.checked) params.append("growth", "1");
       var mine = ++seq;
       fetch(url + "?" + params.toString(), {
         headers: { "Accept": "application/json" },
@@ -6967,6 +7015,9 @@ a:hover {
         schedule();
       } else if (target.name === "start_date" || target.name === "due_date" || target.name === "scale") {
         schedule();
+      } else if (target.name === "recommend_growth") {
+        rememberGrowth(target.checked);
+        schedule();
       } else if (target.name === "assignee_ids") {
         syncAssignButtons(panel);
       }
@@ -6982,7 +7033,32 @@ a:hover {
       if (refreshCapacity) refreshCapacity();
     });
     syncAssignButtons(panel);
+    // 「育成を考慮」は、このブラウザで最後に選んだ方にする(画面に出した表と違えば作り直す)
+    var growthBox = byId("recommend-growth");
+    var saved = readGrowth();
+    if (growthBox && saved !== null && (saved === "1") !== growthBox.checked) {
+      growthBox.checked = saved === "1";
+      refresh();
+    }
     return schedule;
+  }
+
+  var GROWTH_KEY = "workpallet.recommendGrowth";
+
+  function readGrowth() {
+    try {
+      return window.localStorage ? window.localStorage.getItem(GROWTH_KEY) : null;
+    } catch (e) {
+      return null;   // 保存が使えないブラウザの設定では、画面の値のまま
+    }
+  }
+
+  function rememberGrowth(on) {
+    try {
+      if (window.localStorage) window.localStorage.setItem(GROWTH_KEY, on ? "1" : "0");
+    } catch (e) {
+      // 覚えられなくても切り替えはできる
+    }
   }
 
   // ---- メールから下書き ----
