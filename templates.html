@@ -1630,7 +1630,7 @@
         <th scope="col">メンバー</th>
         {% if rec.requirements %}<th scope="col">必要スキル（到達度/必要）</th>{% endif %}
         {% if rec.use_leaves %}<th scope="col">期間中の休み</th>{% endif %}
-        {% if rec.counts_workdays %}<th scope="col" class="text-end text-nowrap">出勤日数<div class="small fw-normal">（時間）</div></th>{% endif %}
+        {% if rec.counts_workdays %}<th scope="col" class="text-end text-nowrap">出勤日数（h）</th>{% endif %}
         <th scope="col" class="text-end text-nowrap">負荷（h/月）</th>
         <th scope="col" class="text-end text-nowrap">{% if rec.scale_label %}担当した後{% else %}余力{% endif %}</th>
         <th scope="col"><span class="visually-hidden">操作</span></th>
