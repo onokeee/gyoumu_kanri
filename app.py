@@ -9148,6 +9148,7 @@ def weekly_form_context(settings):
         "sample_placeholders": SAMPLE_PLACEHOLDER_HELP,
         "preview": preview_names(settings, date.today()),
         "samples": weekly_style_status(),   # 過去の週報(Word)の見本の状況(6-9)
+        "text_max": WEEKLY_TEXT_MAX,        # 見本・注意点の長さの上限(長すぎる欄を、畳まずに出すため)
     }
 
 # ==== 6-4. 週報: 材料の収集と集計 =================================================================

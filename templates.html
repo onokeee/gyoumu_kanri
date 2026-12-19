@@ -4929,12 +4929,18 @@
       {% if wk.samples.active %}
       <div class="alert alert-info small py-2">
         <i class="bi bi-file-earmark-word"></i> 今は、過去の週報（Word）の見本 {{ wk.samples.count }}件の書き方で作ります（<a href="{{ url_for('weekly.samples') }}">「見本（Word）」のタブ</a>）。
-        このとき、下の「チーム全体の見本」「個人の見本」は使いません（「書く際の注意点」は補足として使います）。
+        「書く際の注意点」は補足として使い、見本の書き方と食い違うときは見本を優先します。
       </div>
+      {# 見本（Word）を使うあいだ、テキストの見本は使わないので灰色にして畳む。
+         欄はフォームに残すので、畳んだまま保存しても中身は消えない。長すぎて保存できないときは開いて出す。 #}
+      <details class="weekly-unused" id="weekly-text-samples"
+               {% if wk.settings.team_sample|length > wk.text_max or wk.settings.person_sample|length > wk.text_max %}open{% endif %}>
+        <summary class="small text-muted">チーム全体の見本・個人の見本（今は使いません）</summary>
+        <p class="small text-muted mt-2 mb-2">見本（Word）を使わないときに、AIはこの見本の形に合わせて書きます（見出しは「■」、箇条書きは「・」で始めます）。</p>
       {% else %}
       <p class="small mb-2"><i class="bi bi-file-earmark-word"></i> 過去の週報の Word を入れて、その書き方（章立て・分量・書式・言い回し）を真似ることもできます → <a href="{{ url_for('weekly.samples') }}">「見本（Word）」のタブ</a></p>
-      {% endif %}
       <p class="small text-muted">AIはこの見本の形に合わせて書きます（見出しは「■」、箇条書きは「・」で始めます）。</p>
+      {% endif %}
       <div class="row g-3">
         <div class="col-lg-6">
           <label class="form-label small fw-bold" for="weekly-team_sample">チーム全体の見本</label>
@@ -4944,6 +4950,9 @@
           <label class="form-label small fw-bold" for="weekly-person_sample">個人の見本</label>
           <textarea name="person_sample" id="weekly-person_sample" rows="10" class="form-control form-control-sm">{{ wk.settings.person_sample }}</textarea>
         </div>
+      </div>
+      {% if wk.samples.active %}</details>{% endif %}
+      <div class="row g-3 mt-0">
         <div class="col-12">
           <label class="form-label small fw-bold" for="weekly-guidelines">書く際の注意点</label>
           <textarea name="guidelines" id="weekly-guidelines" rows="5" class="form-control form-control-sm">{{ wk.settings.guidelines }}</textarea>
@@ -6874,6 +6883,17 @@ a:hover {
 }
 .task-skills > summary {
   cursor: pointer;
+}
+/* 週報の設定: 今は使わない欄(見本（Word）を使うあいだのテキストの見本)。入力はできる */
+.weekly-unused > summary {
+  cursor: pointer;
+}
+.weekly-unused label {
+  color: var(--bs-secondary-color);
+}
+.weekly-unused textarea.form-control {
+  background-color: var(--bs-tertiary-bg);
+  color: var(--bs-secondary-color);
 }
 .task-skill-level {
   width: 6.5rem;
