@@ -3703,7 +3703,8 @@
 </div>
 {%- if feature_enabled('analysis') %}
 
-{# ===== エグゼクティブサマリー(マネージャーが今対応することのまとめ。app.py の 9-10。表示だけ。AI分析を使う環境だけ) ===== #}
+{# ===== エグゼクティブサマリー(マネージャーの対応が必要なところだけ。チーム全体 → ヒト別の章。app.py の 9-10。表示だけ。
+   AI分析を使う環境だけ) ===== #}
 {% set s = analysis %}
 <div class="card shadow-sm mb-3 border-primary" id="ai-panel" data-status-url="{{ url_for('manager.analysis_status') }}"
      data-running="{{ 1 if s.run and s.run.running else 0 }}">
@@ -3741,12 +3742,52 @@
     {% elif s.ai and s.ai.error %}
     <div class="alert alert-warning py-2 mb-2"><i class="bi bi-exclamation-triangle"></i> {{ s.ai.error }}</div>
     {% endif %}
-    {% if s.text %}
-    <div class="exec-summary pre-wrap border rounded bg-light px-3 py-2" id="exec-summary">{{ s.text }}</div>
+    {% if s.summary %}
+    {% set es = s.summary %}
+    <div class="exec-summary border rounded bg-light px-3 py-2" id="exec-summary">
+      <section class="exec-team">
+        <h3 class="exec-heading"><i class="bi bi-people-fill"></i> チーム全体
+          <span class="text-muted fw-normal small ms-1">{{ es.head }}</span></h3>
+        {% for line in es.lines %}
+        <div class="pre-wrap{% if loop.first %} fw-bold{% endif %}">{{ line }}</div>
+        {%- if loop.first and es.counts %}
+        <div title="種類ごとのタスクの数（1件のタスクに複数の種類が重なることがあります）">
+          {%- for tag in es.counts %}<span class="badge {{ tag.cls }}">{{ tag.label }}</span> {% endfor -%}
+        </div>
+        {%- endif %}
+        {% endfor %}
+        {% if es.ai_text %}<div class="pre-wrap"><i class="bi bi-stars text-primary" title="AIの分析"></i> {{ es.ai_text }}</div>{% endif %}
+        {% if es.stale %}<div class="text-muted"><i class="bi bi-info-circle"></i> {{ es.stale }}</div>{% endif %}
+        {% if es.ai_missing %}<div class="text-muted"><i class="bi bi-info-circle"></i> 保存されているAIの結果に、エグゼクティブサマリーの分析がありません。アプリの集計で書いています（もう一度「AIで分析」をすると、AIの分析が入ります）。</div>{% endif %}
+        {% if s.ai_note %}<div class="text-muted"><i class="bi bi-exclamation-triangle"></i> {{ s.ai_note }}</div>{% endif %}
+      </section>
+      {% for p in es.people %}
+      <section class="exec-person">
+        <h3 class="exec-heading"><i class="bi bi-person-fill"></i> {{ p.name }}
+          {% if p.task_count %}<span class="badge bg-white text-dark border fw-normal ms-1">対応が必要なタスク {{ p.task_count }}件</span>{% endif %}</h3>
+        {% if p.summary %}<div class="pre-wrap mb-1"><i class="bi bi-stars text-primary" title="AIの分析"></i> {{ p.summary }}</div>{% endif %}
+        <ul class="exec-items">
+          {% for i in p.rows %}
+          <li class="exec-level-{{ i.level }}">
+            <div>
+              {%- for t in i.tasks %}<a class="fw-bold text-decoration-none" href="{{ url_for('tasks.detail', task_id=t.id) }}">「{{ t.title }}」</a>{% endfor %}
+              {% for tag in i.tags %}<span class="badge {{ tag.cls }}">{{ tag.label }}</span> {% endfor %}
+              {%- if i.ai %}<i class="bi bi-stars text-primary" title="AIが進捗の記載・コメントを読んで書いた項目"></i>{% endif %}
+              {%- if i.note %} <span class="text-muted">（{{ i.note }}）</span>{% endif %}
+            </div>
+            {% if i.status %}<div class="pre-wrap">{{ i.status }}</div>{% endif %}
+            {% if i.last %}<div class="text-muted">最後の進捗の記載（{{ i.last.date }} {{ i.last.author }}）: 「{{ i.last.text }}」</div>{% endif %}
+            {% if i.action %}<div><span class="fw-bold"><i class="bi bi-arrow-right-circle"></i> 対応:</span> {{ i.action }}</div>{% endif %}
+          </li>
+          {% endfor %}
+        </ul>
+      </section>
+      {% endfor %}
+    </div>
     {% endif %}
     <div class="text-muted mt-2">
       {% if s.ai_configured %}「AIで分析」で、直近{{ s.default_days }}日の{{ ai_analysis_sent_items() }}がAIの接続先に送られます（{{ s.ai_status }}）。
-      {%- else %}AIが未設定のため、集計のルールで選んだ「いま対応すること」を表示しています（{{ s.ai_status }}）。{% endif %}
+      {%- else %}AIが未設定のため、アプリの集計で分かる「マネージャーの対応が必要なところ」を表示しています（{{ s.ai_status }}）。{% endif %}
     </div>
   </div>
 </div>
@@ -6313,11 +6354,39 @@ body {
   word-break: break-word;
   min-width: 0;
 }
-/* マネージャーダッシュボードのエグゼクティブサマリーの本文(長いときは枠の中でスクロール) */
+/* マネージャーダッシュボードのエグゼクティブサマリーの本文(チーム全体 → ヒト別の章。長いときは枠の中でスクロール) */
 .exec-summary {
-  max-height: 32rem;
+  max-height: 40rem;
   overflow-y: auto;
   line-height: 1.7;
+}
+.exec-heading {
+  font-size: 1rem;
+  font-weight: 700;
+  margin: 0 0 0.25rem;
+}
+/* ヒト別の章(上に区切りの線) */
+.exec-person {
+  border-top: 1px solid var(--bs-border-color);
+  margin-top: 0.75rem;
+  padding-top: 0.6rem;
+}
+/* 章の中の項目(タスクごと。左の線の色は急ぐ度合い: 期限超過は赤、遅れ・停滞・課題は黄、保留・計画なし・負荷は灰色) */
+.exec-items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.exec-items > li {
+  border-left: 4px solid var(--bs-secondary);
+  padding-left: 0.6rem;
+  margin-top: 0.5rem;
+}
+.exec-items > li.exec-level-danger {
+  border-left-color: var(--bs-danger);
+}
+.exec-items > li.exec-level-warning {
+  border-left-color: var(--bs-warning);
 }
 
 .card {

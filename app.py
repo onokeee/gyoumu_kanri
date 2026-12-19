@@ -79,11 +79,11 @@ Python のコードはすべてこの app.py にまとめている。ほかの�
       8-3. タスクの完了からの自動更新
       8-4. スキルマップのAI: 材料と分析コメント
       8-5. 画面(スキル管理の Blueprint に足すルート)
-  9. AI分析(サマリーと推奨アクション)
+  9. AI分析(エグゼクティブサマリー)
       9-1. AI分析: 設定(しきい値)
       9-2. AI分析: 期間と材料
       9-3. AI分析: 集計(①〜④)
-      9-4. AI分析: 推奨アクション(ルール)
+      9-4. AI分析: マネージャーの対応の候補(ルール)
       9-5. AI分析: AIに送る材料(テキスト)と分割
       9-6. AI分析: AIの応答の検証
       9-7. AI分析: 実行(バックグラウンド)と保存
@@ -11326,26 +11326,28 @@ def skill_ai_panel_context():
         **ai_context(),
     }
 
-# #### 9. AI分析(サマリーと推奨アクション) #########################################################
-# マネージャーダッシュボードの一番上の「エグゼクティブサマリー（AI分析）」(9-10)。チームの状況の集計と AI の分析を
-# 1つの文章にまとめて表示する(以前の項目ごとの表の画面〔/manager/analysis〕はなくした)。
+# #### 9. AI分析(エグゼクティブサマリー) ###########################################################
+# マネージャーダッシュボードの一番上の「エグゼクティブサマリー（AI分析）」(9-10)。チームの状況の集計と AI の分析から、
+# マネージャーの対応が必要なところだけを、チーム全体 → ヒト別の章にまとめて表示する(以前の項目ごとの表の画面
+# 〔/manager/analysis〕はなくした)。
 # マネージャーのみ(メンバーは画面・データのどれにもアクセスできない。403)。
-# チームの状況を4つの観点でまとめ、マネージャーが今やることを推奨アクションとして示す:
+# チームの状況を4つの観点で集計し、マネージャーの対応が必要なところを拾う:
 #   ① タスクの進捗   進み(期間内の完了・着手)/遅れ(期限超過・期限が近いのに未着手・
 #                    進行中なのに記載がない・計画の遅れ・計画なし〔19 章〕)/課題(保留中)/マネージャーのコメントへの対応
 #   ② スキル状況     期間内のスキルの更新(自動更新・マネージャーの変更)/メンバーのスキル分布/偏り
 #   ③ 成果物の状況   期間内に完了したタスクの成果の確認(書き直し推奨)・成果の合計・リードタイム
 #   ④ 各人の能力     同時進行数・負荷・リードタイム・成果・書き方・マネージャーのコメントへの対応率
 #                    (指導の参考。順位・点数は付けない)
-#   推奨アクション   マネージャーが今やること(5〜10件。優先度の高い順)
+#   対応の候補       マネージャーの対応が要りそうなもの(ルールで拾う。点数の高い順。9-4)
 # 数値・一覧はすべてコード(この章)で計算する。AI には数値を計算・創作させない。
-# AI(課題の抽出・コメントへの対応の判定・あいまいさの判定・書き直し案・所見・まとめ・推奨アクション)は、
+# AI(課題の抽出・コメントへの対応の判定・あいまいさの判定・書き直し案・所見・エグゼクティブサマリー)は、
 # collect_analysis() の戻り値(下の「集計結果の形」)と、タスク・コメントなどの本文すべてを材料にする(9-5)。
-# 画面に出すのは、そのうちの今すぐ対応が要る推奨アクションを、マネージャーへの文章にしたものだけ(9-10。AI の結果が
-# あれば AI が書いた文章)。
+# 画面に出すのは、そのうちの今すぐ対応が要るもの(期限超過・返信のないコメント・計画の遅れ・記載がない・期限が近いのに
+# 未着手・計画なし・長い保留・負荷が高い人・AI が抜き出した課題と相談)を、チーム全体とヒト別の章にしたものだけ
+# (9-10。AI の結果があれば AI が書いたチーム全体の文章・その人の要点・タスクごとの状況と対応)。
 # ダッシュボードを開くたびにコードで集計してまとめを作り(保存した AI の結果があれば反映する。9-8)、「AIで分析」は
 # 別スレッドで実行して instance/ai_analysis.json に最新の1回分だけを保存する(9-7)。AI が未設定・失敗のときは、
-# コードの集計とルールによる推奨アクションで表示する。
+# コードの集計とルールで拾ったもの(9-4)で表示する。
 # 期間:
 #   「期間内」  保存した AI の結果の期間、無ければ直近30日(「AIで分析」も直近30日。両端の日を含む。9-10)
 #   「現時点」  期限超過・期限が近いのに未着手・記載がない・保留・負荷・スキルの分布と偏り(今の状態)
@@ -11364,14 +11366,11 @@ def skill_ai_panel_context():
 #   skills        ② {updates, distribution, skills, thin_skills, operations, single_operations, concentration}
 #   outputs       ③ {tasks, rewrite, problem_labels, rows, team}
 #   abilities     ④ {rows, progress_rewrite}
-#   actions       推奨アクション [{rank, category, title, target, reason, numbers, score, request, why}]
-#                 (request・why は今すぐ対応が要る種類だけ。エグゼクティブサマリーの文の「〜してください」と理由。9-10)
 # AI の結果を入れる欄(ai / suggestion)は None にしてある(保存した AI の結果を 9-8 で反映する)。
 # 反映すると、次の欄が加わる: progress.issues_ai(課題・相談)、manager_comments の ai・ai_acks・counts・rows、
 # outputs の ai・suggestion(指摘に「あいまい（AI判定）」)、abilities の ai(所見)・ai_notes、skills.ai、
-# ai_other_notes(担当者のいないタスクを読んだ結果)、ai_summary(①〜④のまとめ)、ai_brief(マネージャーへの文章)、
-# ai_actions(AI の推奨アクション)。
-# actions は反映後の集計で選び直す。
+# ai_other_notes(担当者のいないタスクを読んだ結果)、ai_brief(AI が書いたエグゼクティブサマリー。チーム全体の
+# 文章・ヒト別の要点・タスクごとの状況と対応)。
 
 # ==== 9-1. AI分析: 設定(しきい値) =================================================================
 # AI分析の設定。システム設定の「AI分析」タブで変更し、instance/ai_analysis_settings.json
@@ -11563,7 +11562,7 @@ def _analysis_task(task, period, today=None):
     """1件のタスクの材料(全コメント・全状態の変更・計画を含む。表示・AI の材料に使う素の値)。
 
     担当者の名前(assignee_list・assignee_names)は、無効化した人に「［無効］」を付ける(一覧・AI の材料)。
-    推奨アクションで声をかける相手は有効な担当者だけ(active_assignee_list。全員が無効なら担当者のいない
+    マネージャーが声をかける相手は有効な担当者だけ(active_assignee_list。全員が無効なら担当者のいない
     タスクと同じく「担当者を決めて…」にする)。today は計画の遅れを数える今日(分析の基準の日。省略時は _now())。
     """
     assignees = list(task.assignees)
@@ -12462,40 +12461,19 @@ def collect_analysis(period, now, settings):
         "outputs": outputs,
         "abilities": abilities,
     }
-    data["actions"] = rule_actions(data)
     return data
 
-# ==== 9-4. AI分析: 推奨アクション(ルール) =========================================================
-# マネージャーが今やることを、集計結果から優先度の高い順に 5〜10件 選ぶ(AI を使わない)。
-# AI が未設定・失敗のときもこれを表示する(AI の推奨アクションは、この候補と集計結果をもとに作る)。
-# 候補(種類ごとの点数の目安。同じ種類の中は状況が重いものほど高い):
+# ==== 9-4. AI分析: マネージャーの対応の候補(ルール) ===============================================
+# マネージャーの対応が要りそうなものを、集計結果から拾う(AI を使わない。_action_candidates)。
+# 候補 {category, category_label, score, title, target, reason, numbers}。今すぐ対応が要る種類(9-10 の
+# URGENT_ACTION_CATEGORIES)には、エグゼクティブサマリーの項目に使う do(マネージャーがすること)・why(状況)・
+# last(タスクの最後の進捗の記載)も付ける。
+# 使いみち: エグゼクティブサマリーの項目(今すぐ対応が要る種類だけ。9-10)と、「AIで分析」のチームのまとめの材料
+# (点数の高い順に ACTION_CANDIDATES_FOR_AI 件まで。9-5)。
+# 種類ごとの点数の目安(同じ種類の中は状況が重いものほど高い):
 #   期限超過(90〜)・マネージャーのコメントに返信なし(80〜)・計画の遅れ(72〜79)・進行中なのに記載がない(70〜)・
 #   期限が近いのに未着手(65〜70)・計画なし(62)・保留が長い(60〜)・負荷が高い(58〜)・対応できる人が1名以下の業務(55)・
 #   保有者が1名以下のスキル(48〜)・成果の書き直し推奨(45〜)・進捗記載の書き直し推奨(40)
-# 同じ種類ばかりにならないよう種類ごとの上限(ACTION_CAPS)まで選び、5件に満たなければ上限を外して補う。
-
-ACTION_MIN = 5
-ACTION_MAX = 10
-ACTION_CAPS = {
-    "overdue": 3,
-    "manager_comment": 3,
-    "plan_delay": 2,
-    "stale": 2,
-    "due_soon": 2,
-    "plan_missing": 2,
-    "hold": 1,
-    "load": 2,
-    "operation": 1,
-    "skill": 1,
-    "outcome": 2,
-    "progress_writing": 1,
-}
-# ルールの推奨アクションの元になる項目(_action_candidates で作る種類と揃える)
-RULE_ACTION_SOURCES = (
-    "期限超過", "マネージャーのコメントに返信なし", "計画の遅れ", "進行中なのに記載がない", "期限が近いのに未着手",
-    "計画なし", "長い保留", "負荷が高い（月の出勤時間以上）", "対応できる人が1名以下の業務",
-    "保有者が1名以下のスキル", "成果や進捗の書き直し推奨",
-)
 
 ACTION_CATEGORY_LABELS = {
     "overdue": "期限超過",
@@ -12510,17 +12488,15 @@ ACTION_CATEGORY_LABELS = {
     "skill": "スキルの偏り",
     "outcome": "成果の書き方",
     "progress_writing": "進捗の書き方",
-    # AI が候補に無いものを加えたとき(9-6)
-    "other": "そのほか",
 }
 
 def _task_target(item):
     return {"kind": "task", "id": item["task_id"], "label": item["title"]}
 
-SUMMARY_TITLE_MAX = 60   # エグゼクティブサマリーの文章に書くタスク名の文字数(長ければ「…」)
+SUMMARY_TITLE_MAX = 60   # エグゼクティブサマリーに書くタスク名の文字数(長ければ「…」)
 
 def _quote_task(item):
-    """エグゼクティブサマリーの文章の中のタスク名(「」で囲む。長ければ切る)。"""
+    """エグゼクティブサマリーの中のタスク名(「」で囲む。長ければ切る)。"""
     return "「{}」".format(one_line(item["title"], SUMMARY_TITLE_MAX))
 
 def _san(names):
@@ -12540,12 +12516,23 @@ def overdue_days_label(item):
     return business_delay_label(item["overdue_days"], item.get("calendar_days"))
 
 def _analysis_date(d, data):
-    """推奨アクション・AI に送る候補とチームの材料の日付(分析の基準の日時と同じ年は mm/dd、それ以外は yyyy/mm/dd)。
+    """候補(9-4)とチームの材料の日付(分析の基準の日時と同じ年は mm/dd、それ以外は yyyy/mm/dd)。
 
     期限超過のタスク・未完了のタスクのコメントは1年以上前のこともあるため、今年の日付と読まれないよう年を付ける
     (週報・期限超過通知の _date_label と同じ書き方)。
     """
     return _date_label(d, data.get("now") or _now())
+
+SUMMARY_LAST_MAX = 60   # エグゼクティブサマリー・AI の材料に書く「最後の進捗の記載」の文字数(長ければ「…」)
+
+def _last_progress(t, data):
+    """タスクの担当者の最後の進捗の記載 {date, author, text}(無ければ None。エグゼクティブサマリーの項目と、
+    チームのまとめの AI の材料に使う)。"""
+    last = t.get("last_progress") if t else None
+    if not last:
+        return None
+    return {"date": _analysis_date(last["at"], data) if last.get("at") else "", "author": last.get("author") or "",
+            "text": one_line(last.get("body") or "", SUMMARY_LAST_MAX)}
 
 def _action_candidates(data):
     progress = data["progress"]
@@ -12557,15 +12544,17 @@ def _action_candidates(data):
                   "score": round(score, 2), "title": title, "target": target,
                   "reason": reason, "numbers": numbers}
         if prose:
-            # エグゼクティブサマリーの文章の材料(今すぐ対応が要る種類だけ。「〜してください」と理由。9-10)
-            action["request"], action["why"] = prose
+            # エグゼクティブサマリーの項目の材料(今すぐ対応が要る種類だけ。9-10): マネージャーがすること(do。だれに・
+            # どのタスクかは章と項目の見出しに出すので書かない)と状況(why)、タスクの最後の進捗の記載(last)
+            action["do"], action["why"] = prose
+            if target.get("kind") == "task":
+                action["last"] = _last_progress(data["tasks"].get(target["id"]), data)
         out.append(action)
 
     for item in progress["overdue"]:
         bonus = 5 if item["priority"] == PRIORITY_HIGH else 0
         last = item["last_comment"]
         due = _analysis_date(item["due_date"], data)
-        q = _quote_task(item)
         add("overdue", 90 + min(item["overdue_days"], 30) / 3.0 + bonus,
             _ask(item, "と期限超過の見通し（新しい期限・残りの作業）を確認する",
                  "担当者を決めて、期限超過の見通しを確認する"),
@@ -12574,16 +12563,14 @@ def _action_candidates(data):
             ["期限超過 " + overdue_days_label(item),
              "優先度 {}".format(item["priority"]),
              "最後の進捗記載: {}".format(_analysis_date(last["at"], data) if last else "なし")],
-            (_ask(item, "と{}の新しい期限と残りの作業を確認してください".format(q),
-                  "{}の担当者を決めて、新しい期限と残りの作業を確認してください".format(q)),
-             "期限（{}）を過ぎて、まだ{}です".format(due, item["status"])))
-    # マネージャーのコメント: 1つのタスクに要フォローのコメントが複数あっても推奨アクションは1件にする
+            ("新しい期限と残りの作業を確認する",
+             "期限（{}）を過ぎて、まだ{}です（期限超過 {}）".format(due, item["status"], overdue_days_label(item))))
+    # マネージャーのコメント: 1つのタスクに要フォローのコメントが複数あっても候補は1件にする
     # (同じやること・同じ対象が並んで、ほかのタスクの枠を使わないように)。点数は最も高いコメントの点数
     mc_by_task = {}
     for item in progress["manager_comments"]["follow"]:
         if not item["is_open"]:
             continue
-        q = _quote_task(item)
         said = "{}の{}さんのコメント「{}」".format(_analysis_date(item["at"], data), item["author"],
                                              one_line(item["body"], 40))
         if item["replied"]:
@@ -12599,9 +12586,7 @@ def _action_candidates(data):
                     item["judgement"]),
                 ["コメントから {}営業日".format(item["age_days"]), "判定 {}".format(item["judgement"]),
                  "状態 {}".format(item["status"])],
-                (_ask(item, "と、{}でコメントに求めた対応{}の進め方を確認してください".format(
-                    q, "（{}）".format(rest) if rest else ""),
-                      "{}の担当者を決めて、コメントへの対応を依頼してください".format(q)),
+                ("コメントで求めた対応{}の進め方を確認する".format("（{}）".format(rest) if rest else ""),
                  "{}への対応が、AIの判定で「{}」です".format(said, item["judgement"])))
         else:
             candidate = (
@@ -12610,36 +12595,32 @@ def _action_candidates(data):
                 "{} {}さんのコメント「{}」に担当者の返信がない。".format(
                     _analysis_date(item["at"], data), item["author"], one_line(item["body"], 40)),
                 ["経過 {}営業日".format(item["elapsed_days"]), "状態 {}".format(item["status"])],
-                (_ask(item, "に、{}のコメントへの返信と対応を確認してください".format(q),
-                      "{}の担当者を決めて、コメントへの対応を依頼してください".format(q)),
+                ("コメントへの返信と対応を確認する",
                  "{}に、担当者の返信がありません".format(said)))
         mc_by_task.setdefault(item["task_id"], []).append((candidate, item))
     for entries in mc_by_task.values():
-        (score, title, reason, numbers, (request, why)), item = max(entries, key=lambda e: e[0][0])
+        (score, title, reason, numbers, (do, why)), item = max(entries, key=lambda e: e[0][0])
         if len(entries) > 1:
             others = [i for _c, i in entries if i is not item]
             listed = "、".join("{}「{}」".format(_analysis_date(i["at"], data), one_line(i["body"], 20)) for i in others)
             reason += "ほかにも要フォローのコメントが{}件ある（{}）。".format(len(others), listed)
             why += "。ほかにも要フォローのコメントが{}件あります（{}）".format(len(others), listed)
             numbers = numbers + ["要フォローのコメント {}件".format(len(entries))]
-        add("manager_comment", score, title, _task_target(item), reason, numbers, (request, why))
+        add("manager_comment", score, title, _task_target(item), reason, numbers, (do, why))
     for item in progress["stale"]:
-        q = _quote_task(item)
         add("stale", 70 + min(item["elapsed_days"], 30) / 3.0,
             _ask(item, "に進捗の記載を依頼する", "担当者を決めて、進捗を確認する"),
             _task_target(item),
             "進行中なのに{}から{}営業日、進捗の記載がない。".format(
                 item["basis"], item["elapsed_days"]),
             ["経過 {}営業日（しきい値 {}営業日）".format(item["elapsed_days"], progress["stale_days"])],
-            (_ask(item, "に{}の進捗の記載を依頼してください".format(q),
-                  "{}の担当者を決めて、進捗を確認してください".format(q)),
+            ("進捗の記載を依頼する",
              "進行中ですが、{}から{}営業日、進捗の記載がありません".format(item["basis"], item["elapsed_days"])))
     # 計画の遅れ(19 章。タスク1件に1つ。点数は 72〜79: 記載がない〔70〜〕の基点より上・返信なし〔80〜〕より下)
     for item in progress.get("plan_delay") or []:
         step = one_line(item["step_title"], 30)
         others = item["delayed_count"] - 1
         delay = plan_delay_label(item["delay_days"], item["calendar_days"])
-        q = _quote_task(item)
         add("plan_delay", 72 + min(item["delay_days"], 7),
             _ask(item, "と計画の遅れ（手順「{}」）を確認する".format(step),
                  "担当者を決めて、計画の遅れ（手順「{}」）を確認する".format(step)),
@@ -12648,8 +12629,7 @@ def _action_candidates(data):
                 step, _analysis_date(item["step_date"], data), delay, "ほかに遅れ {}件。".format(others) if others else ""),
             ["遅れ {}".format(delay), "遅れの手順 {}件".format(item["delayed_count"]),
              "完了 {}/{}".format(item["plan_done"], item["plan_total"])],
-            (_ask(item, "と{}の計画の遅れ（手順「{}」）を確認してください".format(q, step),
-                  "{}の担当者を決めて、計画の遅れ（手順「{}」）を確認してください".format(q, step)),
+            ("計画の遅れ（手順「{}」）を確認する".format(step),
              "手順「{}」の予定日（{}）を過ぎています（遅れ {}）{}".format(
                  step, _analysis_date(item["step_date"], data), delay,
                  "。ほかにも遅れている手順が{}件あります".format(others) if others else "")))
@@ -12658,20 +12638,17 @@ def _action_candidates(data):
         # 記載がない〔70 より上〕より上にしない)。N1 が5以下(既定は5)なら今までどおり 65＋(N1−残り営業日)、
         # それより大きければ帯の幅(5)に縮める
         n1, left = progress["due_soon_days"], item["days_left"]
-        q = _quote_task(item)
         add("due_soon", 65 + (n1 - left if n1 <= 5 else 5.0 * (n1 - left) / n1),
             _ask(item, "と着手の予定を確認する", "担当者を決めて、着手の予定を立てる"),
             _task_target(item),
             "期限（{}）まで残り{}営業日なのに未着手。".format(
                 _analysis_date(item["due_date"], data), item["days_left"]),
             ["残り {}営業日（しきい値 {}営業日）".format(item["days_left"], progress["due_soon_days"])],
-            (_ask(item, "と{}の着手の予定を確認してください".format(q),
-                  "{}の担当者を決めて、着手の予定を立ててください".format(q)),
+            ("着手の予定を確認する",
              "期限（{}）まで残り{}営業日ですが、まだ未着手です".format(
                  _analysis_date(item["due_date"], data), item["days_left"])))
     # 計画なし(19 章。点数は 62: 期限が近いのに未着手〔65〜〕と保留〔60〜〕の間。有効な担当者のいるタスクだけ)
     for item in progress.get("plan_missing") or []:
-        q = _quote_task(item)
         add("plan_missing", 62,
             _ask(item, "にゴールまでの計画（手順と実行予定日）の登録を依頼する",
                  "担当者を決めて、ゴールまでの計画（手順と実行予定日）を立てる"),
@@ -12680,21 +12657,18 @@ def _action_candidates(data):
             ["手順 0件", "状態 {}".format(item["status"]),
              "開始日 {}".format(_analysis_date(item["start_date"], data)) if item["start_date"]
              else "登録 {}".format(_analysis_date(_to_date(item["created_at"]), data))],
-            (_ask(item, "に{}のゴールまでの計画（手順と実行予定日）の登録を依頼してください".format(q),
-                  "{}の担当者を決めて、ゴールまでの計画（手順と実行予定日）を立ててください".format(q)),
+            ("ゴールまでの計画（手順と実行予定日）の登録を依頼する",
              item["reason"].rstrip("。").replace("計画が無い", "計画がありません")))
     for item in progress["hold"]:
         days = item["hold_days"] or 0
         if days < progress["stale_days"]:
             continue
-        q = _quote_task(item)
         add("hold", 60 + min(days, 30) / 3.0,
             _ask(item, "と保留の理由・再開の条件を確認する", "保留の理由・再開の条件を確認する（担当者なし）"),
             _task_target(item),
             "保留が{}営業日続いている。".format(days),
             ["保留 {}営業日（しきい値 {}営業日）".format(days, progress["stale_days"])],
-            (_ask(item, "と{}の保留の理由と再開の条件を確認してください".format(q),
-                  "{}の保留の理由と再開の条件を確認してください（担当者がいません）".format(q)),
+            ("保留の理由と再開の条件を確認する",
              "保留が{}営業日続いています".format(days)))
     for row in data["abilities"]["rows"]:
         capacity_h = row.get("capacity_h", _LOAD_FULL)   # 月の出勤時間(余力の分母。5-7)
@@ -12706,7 +12680,7 @@ def _action_candidates(data):
             "月間の目安工数が月の出勤時間（{}h/月）以上。".format(capacity_h),
             ["負荷 {}h/月".format(row["load_h"]), "出勤時間 {}h/月".format(capacity_h),
              "未完了のタスク {}件".format(row["task_open"]), "進行中 {}件".format(row["doing"])],
-            ("{}さんのタスクの割り振りや期限を見直して、負荷を下げてください".format(row["name"]),
+            ("タスクの割り振りや期限を見直して、負荷を下げる",
              "月間の目安工数が{}h/月で、月の出勤時間（{}h/月）以上です".format(row["load_h"], capacity_h)))
     for op in skills["single_operations"]:
         add("operation", 55 + (1 if op["capable_count"] == 0 else 0),
@@ -12756,24 +12730,6 @@ def _action_candidates(data):
             ["書き直し推奨 {}件".format(len(rows))])
     return out
 
-def rule_actions(data):
-    """ルールによる推奨アクション(優先度の高い順に最大 ACTION_MAX 件)。"""
-    candidates = sorted(_action_candidates(data), key=lambda a: -a["score"])
-    picked, rest, used = [], [], {}
-    for action in candidates:
-        if used.get(action["category"], 0) < ACTION_CAPS.get(action["category"], 1):
-            used[action["category"]] = used.get(action["category"], 0) + 1
-            picked.append(action)
-        else:
-            rest.append(action)
-    if len(picked) < ACTION_MIN:
-        picked.extend(rest[:ACTION_MIN - len(picked)])
-    picked.sort(key=lambda a: -a["score"])
-    picked = picked[:ACTION_MAX]
-    for rank, action in enumerate(picked, start=1):
-        action["rank"] = rank
-    return picked
-
 # ==== 9-5. AI分析: AIに送る材料(テキスト)と分割 ===================================================
 # AI には件数だけでなく本文をすべて渡す(タスクのタイトル・説明、すべてのコメント〔記載者・日時〕、
 # 状態の変更、成果〔完了したタスクの記載と、未完了のタスクの途中の記載・見込み〕、スキル〔Lv1以上のすべて〕、
@@ -12789,8 +12745,8 @@ def rule_actions(data):
 #                   1回で読めたときはその呼び出しで所見も作り、分けたときは最後に所見だけを作る呼び出しを加える。
 #   2. 担当者なし   メンバーのだれにも関係しないタスク(担当者がいない・マネージャーだけが担当)。所見は作らない
 #   3. スキル       スキルの偏り・メンバーごとのスキル(Lv1以上のすべて)と期間内のスキルの更新(長いときは分ける)
-#   4. チーム       ①〜④の数値・各人の所見・スキルのまとめ・ルールの推奨アクションの候補
-#                   → 観点ごとのまとめと推奨アクション。材料が chunk_chars より長いときは、詳細な一覧
+#   4. チーム       ①〜④の数値・各人の所見・スキルのまとめ・マネージャーの対応の候補(9-4)
+#                   → エグゼクティブサマリー(9-10)。材料が chunk_chars より長いときは、詳細な一覧
 #                   (要フォローのコメント・課題・保留・担当者のいないタスクのメモ・各人の数値と所見)を分けて
 #                   先に要約し(チームの材料の要約)、件数などの数値・要約・候補・ID を送る(候補が入りきらない
 #                   ときは、点数の低い候補の件数を書く)
@@ -12799,7 +12755,7 @@ def rule_actions(data):
 
 ANALYSIS_GROUP_OTHER = "other"
 ANALYSIS_OTHER_LABEL = "担当者のいないタスク（マネージャーだけ・無効化したメンバーだけが担当のものを含む）"
-# チームのまとめに渡す推奨アクションの候補の数の上限(点数の高い順。残りの件数は材料に書く)
+# チームのまとめに渡すマネージャーの対応の候補の数の上限(点数の高い順。残りの件数は材料に書く)
 ACTION_CANDIDATES_FOR_AI = 40
 # 分けて送るタスクの経過メモ・成果の事実メモの最大文字数(1件)
 AI_MEMO_MAX = 800
@@ -12814,8 +12770,8 @@ HEAD_CHANGES_SHOWN = 3
 # チームの材料の要約: 1回の呼び出しで観点ごとに返してもらう要点の数・要約を繰り返す回数の上限
 TEAM_DIGEST_POINTS = 3
 TEAM_DIGEST_ROUNDS = 3
-# チームのまとめの材料が長いときにも入れる推奨アクションの候補の数(AI の推奨アクションが5件に満たなければ
-# ルールの推奨アクションで補う。9-6)
+# チームのまとめの材料が長いときにも入れるマネージャーの対応の候補の数(AI が書かなかった要対応のタスクは、
+# エグゼクティブサマリーが集計のルールの書き方で出す。9-10)
 TEAM_MIN_CANDIDATES = 3
 # チームのまとめの材料のうち、長いときに先に要約する詳細な部分(team_material_sections の名前)
 TEAM_DETAIL_SECTIONS = ("follow", "issues", "other", "hold", "persons")
@@ -13694,12 +13650,16 @@ def team_material_sections(data, candidates, hidden_candidates):
     return sections
 
 def team_candidate_lines(candidates, hidden_candidates):
-    lines = ["", "【推奨アクションの候補（アプリのルールで抽出。点数の高い順）】"]
-    for ref, c in candidates:
+    lines = ["", "【マネージャーの対応の候補（アプリのルールで抽出。点数の高い順）】"]
+    for c in candidates:
         # やること・理由・根拠には、利用者が書いた本文(コメント・氏名・スキル名など)が入るため、記号を置き換える
-        lines.append("{} [{}] {} ／ 対象: {} ／ 理由: {} ／ 根拠: {}".format(
-            ref, c["category_label"], _inline(c["title"]), _target_text(c["target"]), _inline(c["reason"]),
-            "、".join(_inline(n) for n in c["numbers"])))
+        # 今すぐ対応が要る種類のタスクには、担当者の最後の進捗の記載も付ける(止まっている理由を読み取る材料。9-10)
+        last = c.get("last")
+        lines.append("・[{}] {} ／ 対象: {} ／ 理由: {} ／ 根拠: {}{}".format(
+            c["category_label"], _inline(c["title"]), _target_text(c["target"]), _inline(c["reason"]),
+            "、".join(_inline(n) for n in c["numbers"]),
+            " ／ 最後の進捗の記載: {} {}さん「{}」".format(last["date"], _inline(last["author"]), _inline(last["text"]))
+            if last else ""))
     if hidden_candidates:
         lines.append("（ほかに点数の低い候補が {}件あります）".format(hidden_candidates))
     return lines
@@ -13711,7 +13671,7 @@ def team_id_lines(data):
             "スキル: " + ("、".join("S{} {}".format(s["skill_id"], _inline(s["name"])) for s in sk["skills"]) or "なし"),
             "業務: " + ("、".join("O{} {}".format(op["operation_id"], _inline(op["name"])) for op in sk["operations"])
                       or "なし"),
-            "タスク: 【① タスクの進捗】【推奨アクションの候補】などに書かれた T の付いたID"]
+            "タスク: 【① タスクの進捗】【マネージャーの対応の候補】などに書かれた T の付いたID"]
 
 def _target_text(target):
     kind = target.get("kind")
@@ -13733,23 +13693,26 @@ def team_digest_messages(chunk, index, count, round_no=1):
     ], '{"progress": ["要点"], "skills": ["要点"], "outputs": ["要点"], "abilities": ["要点"]}', ["【材料】", chunk["text"]])
 
 def team_messages(material_lines):
-    """チームのまとめと推奨アクションの依頼(material_lines は材料の行)。"""
+    """チームのまとめ(エグゼクティブサマリー。9-10)の依頼(material_lines は材料の行)。"""
     return _analysis_request(AI_KIND_TEAM, [
         "【材料】は、チームの状況をアプリが集計した数値と、各人の材料を読んだ結果（AIの所見・判定）です。",
-        "1. summary: ①〜④ のそれぞれについて、マネージャー向けのまとめを3件まで書く"
-        "（progress: ① タスクの進捗、skills: ② スキル状況、outputs: ③ 成果物の状況、abilities: ④ 各人の能力）。",
-        "2. actions: マネージャーがいま行うことを、優先度の高い順に{}〜{}件。【推奨アクションの候補】から選ぶときは ref に候補のID"
-        "（A1 など）を書く。候補に無いことを加えるときは ref を空にし、target に対象のID（T12・P3・S5・O2 のどれか）を書く。"
-        "title（やること）・reason（理由）・numbers（根拠の数値。【材料】に書かれた数値をそのまま使う）を書く。".format(
-            ACTION_MIN, ACTION_MAX),
-        "3. brief: マネージャーへのメッセージを、です・ます調の文章で書く（箇条書き・番号・見出しにしない）。actions のうち、"
-        "いますぐ対応が要るもの（期限超過・返信のないコメント・計画の遅れ・進捗の記載がない・期限が近いのに未着手・計画なし・"
-        "長い保留・負荷が高い人）を優先度の高い順に「まず」「次に」などでつなぎ、だれと何をするか・なぜかが分かるように"
-        "{}字以内で書く。タスク名・氏名・日付・数値は【材料】のとおりに書き、ID（T12 など）は書かない。いますぐ対応が要るものが"
-        "無ければ、そのことを1文で書く。".format(BRIEF_CHARS),
-    ], '{"summary": {"progress": ["まとめ"], "skills": ["まとめ"], "outputs": ["まとめ"], "abilities": ["まとめ"]}, '
-       '"actions": [{"ref": "A1", "target": "", "title": "やること", "reason": "理由", "numbers": ["根拠の数値"]}], '
-       '"brief": "マネージャーへのメッセージ（文章）"}',
+        "brief: マネージャーが読むエグゼクティブサマリーを書く。マネージャーの対応が必要なこと（止まっている・遅れている・"
+        "課題や相談がある・このままだと問題になる）だけを書く。順調に進んでいること・良い点・対応が要らないことは書かない。"
+        "文は、です・ます調で、タスク名・氏名・日付・数値を【材料】のとおりに書く（文の中に ID〔T12 など〕は書かない）。"
+        "【マネージャーの対応の候補】はアプリが集計のルールで拾ったもの。候補の事実を並べ直すだけにせず、【材料】の進捗の記載・"
+        "コメント・課題・各人の所見から読み取れる理由やつながりを加える。候補に無くても、【材料】から対応が必要と読み取れる"
+        "タスク・人は書く。",
+        "  team: チーム全体の状況を{}字以内の文章で書く（いま一番の問題は何か・複数の人やタスクに共通する原因や傾向・"
+        "最優先で対応すること。件数の内訳は画面に別に出るので並べない）。".format(BRIEF_TEAM_CHARS),
+        "  people: 対応が必要な人だけを、急ぐ人から順に書く（対応が必要なことの無い人は書かない）。person はメンバーの ID"
+        "（P3 など。メンバーの担当でないタスクは空文字）。summary は、その人の状況の要点（何が止まっているか・その理由・"
+        "負荷や進め方で気になること）を{}字以内。items は、その人の対応が必要なタスクを急ぐ順に{}件まで: task はタスクの ID"
+        "（T12 など）、status は状況（進捗の記載・コメント・課題から読み取れる、止まっている理由・困っていること・このままだと"
+        "どうなるか）を{}字以内、action はマネージャーがすること（だれに何を確認する・依頼する・決めるか）を{}字以内。".format(
+            BRIEF_PERSON_CHARS, BRIEF_ITEMS_MAX, BRIEF_STATUS_CHARS, BRIEF_ACTION_CHARS),
+        "  対応が必要なことが無ければ、people を空の配列にして、team にそのことを1文で書く。",
+    ], '{"brief": {"team": "チーム全体の状況", "people": [{"person": "P3", "summary": "その人の状況の要点", '
+       '"items": [{"task": "T12", "status": "状況", "action": "マネージャーがすること"}]}]}}',
        ["【材料】"] + list(material_lines))
 
 # ==== 9-6. AI分析: AIの応答の検証 =================================================================
@@ -13761,9 +13724,8 @@ def team_messages(material_lines):
 #     (「/」「:」で区切った2つの数〔12/20 件・1:30 など〕の細かい決まりは AllowedNumbers と AnalysisRun.written の説明を参照)。
 #     書き直し案・課題・コメントの判定は、そのタスクのタイトル・説明・コメントの本文・成果・アプリの計算に
 #     ある数量だけを使ってよい(task_allowed_numbers。登録・期限などの日時は日付としてだけ認める)
-#   - 推奨アクションの対象は、候補(ref)か、実在するタスク・メンバー・スキル・業務の ID だけ。
-#     根拠の数値は材料にある数値だけ(無ければ候補・対象のコードの数値を使う)。5件に満たなければ
-#     ルールの推奨アクションで補う
+#   - エグゼクティブサマリー(brief)の人・タスクは、実在するメンバー・タスクの ID だけ(take_brief)。
+#     AI が書かなかった要対応のタスクは、表示するときに集計のルールの書き方で出す(9-10)
 
 AI_TEXT_MAX = 400
 AI_SUGGESTION_MAX = 1500
@@ -13860,7 +13822,7 @@ class AllowedNumbers:
     written: content の「/」「:」で区切った2つの数のうち、数量としても認めるもの(_fraction_key の集合。
     利用者が書いた本文・アプリの計算にあるもの。AnalysisRun.written)。None なら content のものをすべて認める
     (content が利用者の本文とアプリの計算だけのとき。task_allowed_numbers)。材料の全体を content として渡すときに、
-    アプリが書いた日付(推奨アクションの候補の「期限（10/13）」など)や AI の文の「10/01」を数量にしないため。
+    アプリが書いた日付(マネージャーの対応の候補の「期限（10/13）」など)や AI の文の「10/01」を数量にしないため。
     fractions: 数量としても認めた「/」「:」の2つの数(_fraction_key の集合。written を作るのに使う)。
     """
 
@@ -14030,8 +13992,13 @@ def _pairs_texts(pairs):
     return ({key: [text for text, _n in items] for key, items in pairs.items()},
             sum(n for items in pairs.values() for _text, n in items))
 
-BRIEF_CHARS = 600    # AI に頼むマネージャーへの文章の長さ(チームのまとめの brief。9-5)
-BRIEF_MAX = 1200     # 保存・表示するマネージャーへの文章の最大文字数(長ければ「…」)
+# AI が書くエグゼクティブサマリー(チームのまとめの brief。9-5・9-10)の文の長さ: (AI に頼む文字数, 保存・表示する最大。
+# 長ければ「…」)
+BRIEF_TEAM_CHARS, BRIEF_TEAM_MAX = 300, 600       # チーム全体の状況
+BRIEF_PERSON_CHARS, BRIEF_PERSON_MAX = 120, 240   # その人の状況の要点
+BRIEF_STATUS_CHARS, BRIEF_STATUS_MAX = 120, 240   # タスクの状況
+BRIEF_ACTION_CHARS, BRIEF_ACTION_MAX = 60, 120    # マネージャーがすること
+BRIEF_ITEMS_MAX = 8                               # 1人の章に書くタスクの数
 # 行の先頭の箇条書き・番号の記号(「・」「-」「1.」「(1)」「①」など)
 _BRIEF_MARK = re.compile(r"^(?:[-*・●○■□◆◇▶►]+|\d{1,2}\s*[.)．）]|[（(]\d{1,2}[）)]|[①-⑳])\s*")
 # 対象の ID(T12・P3・S5・O2)。続けて「名前」が書かれていればそれも
@@ -14039,7 +14006,7 @@ _BRIEF_ID = re.compile(r"(?<![A-Za-z0-9])([TPSO])(\d+)(「[^」\n]*」)?")
 _SENTENCE_ENDS = ("。", "！", "？", "!", "?", "」", "）", ")")
 
 def brief_lines(value):
-    """AI が書いたマネージャーへの文章(文字列。文字列の配列ならつなぐ)を、箇条書きでない文章にする。
+    """AI が書いた文章(チーム全体の状況・その人の要点。文字列。文字列の配列ならつなぐ)を、箇条書きでない文章にする。
 
     行の先頭の箇条書き・番号の記号を除き、段落(空行で区切る)の中の行を1つの文章につなぐ(文の終わりが無い行には
     「。」を付ける)。文字列でなければ空文字。材料に無い数値を◯にする(mask_numbers)より前に使う(番号の数字を◯に
@@ -14066,10 +14033,6 @@ def brief_names(text, data):
     書かれていれば ID だけを除く。実在しない ID はそのまま)。mask_numbers の後に使う(名前の中の数字を◯にしないため)。
     """
     return _BRIEF_ID.sub(lambda match: _brief_name(match, data), str(text or ""))
-
-def brief_prose(text, data):
-    """AI が書いたマネージャーへの文章を表示する形にする(brief_lines と brief_names。数値の確かめはしない)。"""
-    return brief_names(brief_lines(text), data)
 
 def _brief_name(match, data):
     """brief_names の ID の置き換え(名前。実在しなければ元のまま)。"""
@@ -14113,8 +14076,8 @@ def _brief_name(match, data):
 #   issues [{task_id, kind, text, source, fp}], manager_comments {コメントID: {request, needs_response, judgement,
 #   remaining, evidence, fp_request, fp}}, outcomes {タスクID: {vague, reason, suggestion, fp}}, progress_comments
 #   {コメントID: {reason, suggestion, rule, fp}}, persons {メンバーID: {notes, findings}}, other_notes,
-#   skills {summary, growth, bias}(以前の版の結果の tests は読まない), team {summary}, actions [推奨アクション],
-#   actions_source("ai" / "rule"),
+#   skills {summary, growth, bias}(以前の版の結果の tests は読まない), team {brief〔9-10〕}
+#   (以前の版の結果の team.summary〔①〜④のまとめ〕・actions・actions_source〔推奨アクション〕は読まない),
 #   aborted(続けて失敗したため途中で中止したときの説明。中止しなかったときは無い)
 #   fp / fp_request は、判定に使った材料の指紋(9-8。分析の後に材料が変わった項目の判定は使わない)
 # 途中で中止したとき(aborted)は、行わなかった呼び出しを1つの「未読込」にまとめる。同じ期間の結果が保存済みなら、
@@ -14195,8 +14158,6 @@ class AnalysisRun:
             "other_notes": [],
             "skills": None,
             "team": None,
-            "actions": [],
-            "actions_source": "rule",
         }
 
     # ------------------------------------------------------------------ 共通
@@ -14294,7 +14255,7 @@ class AnalysisRun:
         (12/20 件・3/5 ページ・1:30 など)を数量としても認めてよいもの(AllowedNumbers の written)。
 
         task_ids のタスクの利用者が書いた本文(タイトル・説明・コメントの本文・成果)・アプリの計算と、app_texts
-        (アプリが計算した【数値】など。日付は日付としてだけ読む)にあるもの。アプリが書いた日付(推奨アクションの
+        (アプリが計算した【数値】など。日付は日付としてだけ読む)にあるもの。アプリが書いた日付(マネージャーの対応の
         候補の「期限（10/13）」・要フォローのコメントの「09/15」)や、AI が書いた文(所見・分かったこと・経過メモ・
         要約)にだけある「/」「:」の数は含めない(9-6)。
         """
@@ -14611,8 +14572,7 @@ class AnalysisRun:
         apply_ai_result(merged, self.result)
         ranked = sorted(_action_candidates(merged), key=lambda a: -a["score"])
         shown = ranked[:ACTION_CANDIDATES_FOR_AI]
-        sections = team_material_sections(merged, [("A{}".format(i), c) for i, c in enumerate(shown, 1)],
-                                          len(ranked) - len(shown))
+        sections = team_material_sections(merged, shown, len(ranked) - len(shown))
         material = [line for _name, lines in sections for line in lines]
         # 「/」「:」の2つの数は、利用者が書いた本文(すべてのタスク)とアプリが計算した数値(チームの集計・各人の
         # 【数値】)にあるものだけを数量としても認める(候補・要フォローのコメントの日付、AI の文の日付は日付としてだけ)
@@ -14620,37 +14580,16 @@ class AnalysisRun:
             [line for name, lines in sections if name in TEAM_NUMBER_SECTIONS for line in lines]
             + [person_numbers_text(merged, row["user_id"]) for row in merged["abilities"]["rows"]]))
         if len("\n".join(material)) > budget:
-            material, shown = self.team_digest(merged, sections, ranked, budget, written)
-        candidates = [("A{}".format(i), c) for i, c in enumerate(shown, 1)]
+            material = self.team_digest(merged, sections, ranked, budget, written)
         messages = team_messages(material)
-        parsed = self.call("チームのまとめと推奨アクション", messages)
-        fallback = rule_actions(merged)
+        parsed = self.call("チームのまとめ", messages)
         if parsed is None:
-            self.result["actions"] = _jsonable_actions(fallback)
             return
         allowed = AllowedNumbers("\n".join(material), written=written)
-        summary = _dict_or_empty(parsed.get("summary"))
-        texts, self.masks[("team",)] = _pairs_texts(
-            {key: self.line_pairs(summary.get(key), allowed, 3) for key, _label in SUMMARY_KEYS})
-        # マネージャーへの文章(エグゼクティブサマリー。箇条書きの記号を除いて文章にし → 材料に無い数値は◯ → ID は名前に)
-        brief, n_brief = self.masked(brief_lines(parsed.get("brief")), allowed, BRIEF_MAX)
-        brief = brief_names(brief, merged)
-        if brief:
-            self.masks[("team",)] += n_brief
-        self.result["team"] = {"summary": texts, "brief": brief}
-        actions, masked = self.take_actions(parsed.get("actions"), dict(candidates), merged, allowed, fallback)
-        if actions:
-            self.masks[("actions",)] = masked
-            self.result["actions"] = actions
-            self.result["actions_source"] = "ai"
-        elif not fallback and not ranked:
-            # 候補もルールの推奨アクションも無い(いま対応が必要な項目が無い): AI が空で答えたのは正しい応答
-            # (失敗の注意を出さない。画面は「いま対応が必要な項目はありません」)
-            self.result["actions"] = []
-            self.result["actions_source"] = "ai"
-        else:
-            self.result["errors"].append("推奨アクション: AIの応答に使える推奨アクションが無かったため、ルールで選びました。")
-            self.result["actions"] = _jsonable_actions(fallback)
+        # AI が書いたエグゼクティブサマリー(チーム全体の文章・ヒト別の要点・タスクごとの状況と対応。9-10)。
+        # brief の外側を省いて team・people をそのまま返した応答も読む
+        brief, self.masks[("team",)] = self.take_brief(parsed["brief"] if "brief" in parsed else parsed, merged, allowed)
+        self.result["team"] = {"brief": brief}
 
     def team_digest(self, merged, sections, ranked, budget, written=None):
         """チームのまとめの材料が長いとき: 詳細な一覧を分けて要約し、数値・要約・候補・ID の材料を作る。
@@ -14658,9 +14597,9 @@ class AnalysisRun:
         written: 「/」「:」の2つの数を数量としても認めるもの(run_team の written。AllowedNumbers の written)。
 
         要約がまだ長いときは、要約の要点をさらに要約する(TEAM_DIGEST_ROUNDS 回まで)。候補は入りきる数まで
-        (少なくとも TEAM_MIN_CANDIDATES 件。AI は候補に無い対象も ID で加えられる)にし、残りの件数を書く。
+        (少なくとも TEAM_MIN_CANDIDATES 件)にし、残りの件数を書く。
         それでも長いときは、その旨を注意に残してそのまま送る。
-        戻り値: (材料の行, 材料に入れた候補)
+        戻り値: 材料の行
         """
         detail = {name: lines for name, lines in sections if name in TEAM_DETAIL_SECTIONS}
         core = [line for name, lines in sections if name not in TEAM_DETAIL_SECTIONS + ("candidates", "ids")
@@ -14718,105 +14657,75 @@ class AnalysisRun:
         room = budget - len("\n".join(core + digest + ids)) - 1
         shown = []
         for c in ranked[:ACTION_CANDIDATES_FOR_AI]:
-            trial = team_candidate_lines([("A{}".format(i), x) for i, x in enumerate(shown + [c], 1)],
-                                         len(ranked) - len(shown) - 1)
+            trial = team_candidate_lines(shown + [c], len(ranked) - len(shown) - 1)
             if len(shown) >= TEAM_MIN_CANDIDATES and len("\n".join(trial)) > room:
                 break
             shown.append(c)
-        material = core + digest + team_candidate_lines(
-            [("A{}".format(i), c) for i, c in enumerate(shown, 1)], len(ranked) - len(shown)) + ids
+        material = core + digest + team_candidate_lines(shown, len(ranked) - len(shown)) + ids
         size = len("\n".join(material))
         if size > budget:
             self.result["errors"].append(
                 "チームのまとめ: 詳細を要約しても材料（{}文字）が「1回に送る材料の最大文字数」（{}文字）を超えたため、"
                 "そのまま送りました。".format(size, budget))
-        return material, shown
+        return material
 
-    def take_actions(self, value, candidates, merged, allowed, fallback):
-        """AI の推奨アクションを検証する(5件に満たなければルールの推奨アクションで補う)。
+    def take_brief(self, value, merged, allowed):
+        """AI が書いたエグゼクティブサマリー(brief)を検証する。
 
-        戻り値: (推奨アクション〔使えるものが無ければ空〕, 使った推奨アクションのやること・理由で◯にした数)。
+        文は、材料に無い数値を◯にし、ID(T12 など)を名前にする(チーム全体の状況・その人の要点は、箇条書きの記号を除いて
+        文章にしてから)。person はメンバーの ID(空は、メンバーの担当でないタスクの章)、task は実在するタスクの ID だけを
+        受け付ける(同じ人・同じ人の同じタスクは最初の1つ)。タスクには、見分ける印(tid)と材料の指紋(fp)を付ける
+        (分析の後に変わったタスクの文を使わないため。9-8)。文章だけで答えたときは、チーム全体の状況として使う。
+
+        戻り値: ({"team": 文章, "people": [{"id", "username", "summary", "items": [{"task", "tid", "fp", "status",
+        "action"}]}]}〔使えるものが無ければ None〕, ◯にした数)。
         """
-        out, keys, masked = [], set(), 0
-        for raw in _ai_dicts(value):
-            if len(out) >= ACTION_MAX:
-                break
-            ref = _id_text(raw.get("ref"))
-            cand = candidates.get(ref)
-            target = cand["target"] if cand else _parse_target(raw.get("target"), merged)
-            if target is None:
-                continue
-            title, n_title = self.masked(raw.get("title"), allowed)
-            if not title:
-                title, n_title = (cand["title"] if cand else ""), 0
-            if not title:
-                continue
-            numbers = []
-            for v in _list_or_empty(raw.get("numbers")):
-                # 材料に無い数値を含む行は使わない
-                n = _ai_text(v, 120)
-                if n and allowed.covers(n) and n not in numbers:
-                    numbers.append(n)
-            if not numbers:
-                numbers = list(cand["numbers"]) if cand else _target_numbers(target, merged)
-            if not numbers:
-                continue
-            key = (target.get("kind"), target.get("id"), cand["category"] if cand else title)
-            if key in keys:
-                continue
-            keys.add(key)
-            reason, n_reason = self.masked(raw.get("reason"), allowed)
-            if not reason:
-                reason, n_reason = (cand["reason"] if cand else ""), 0
-            masked += n_title + n_reason
-            out.append({
-                "category": cand["category"] if cand else "other",
-                "category_label": cand["category_label"] if cand else ACTION_CATEGORY_LABELS["other"],
-                "title": title,
-                "target": _identified_target(target, merged),
-                "reason": reason,
-                "numbers": numbers,
-                "ref": ref if cand else None,
-                "source": "ai",
-                # エグゼクティブサマリーの文章の材料(候補から選んだものだけ。9-10)
-                "request": cand.get("request") if cand else None,
-                "why": cand.get("why") if cand else None,
-            })
-        if not out:
-            return [], 0
-        for action in fallback:
-            if len(out) >= ACTION_MIN:
-                break
-            key = (action["target"].get("kind"), action["target"].get("id"), action["category"])
-            if key in keys:
-                continue
-            keys.add(key)
-            out.append(dict(_jsonable_actions([action])[0], source="rule",
-                            target=_identified_target(action["target"], merged)))
-        for rank, action in enumerate(out, 1):
-            action["rank"] = rank
-        return out, masked
+        if isinstance(value, (str, list)):
+            value = {"team": value}
+        value = _dict_or_empty(value)
+        masked = [0]
 
-def _identified_target(target, data):
-    """推奨アクションの対象に、タスク・人を見分ける印(tid・username)を付ける(保存した後に同じIDの別のタスク・人と
-    取り違えない。9-8)。
-    """
-    if target.get("kind") == "task" and target.get("id") in data["tasks"]:
-        t = data["tasks"][target["id"]]
-        return dict(target, tid=task_identity(t), fp=action_fingerprint(t))
-    if target.get("kind") == "person":
-        member = _row_by(data["members"], target.get("id"))
-        if member is not None:
-            return dict(target, username=member.get("username") or "")
-    return target
+        def text_of(raw, limit, prose=False):
+            text, n = self.masked(brief_lines(raw) if prose else raw, allowed, limit)
+            masked[0] += n if text else 0
+            return brief_names(text, merged)
 
-def _jsonable_actions(actions):
-    """推奨アクションを保存できる形にする(rank・score などはそのまま)。"""
-    keys = ("rank", "category", "category_label", "title", "target", "reason", "numbers", "score", "request", "why")
-    return [dict({k: a.get(k) for k in keys}, source="rule") for a in actions]
+        team = text_of(value.get("team"), BRIEF_TEAM_MAX, prose=True)
+        people, seen = [], set()
+        for raw in _ai_dicts(value.get("people")):
+            who = _id_text(raw.get("person"))
+            target = _parse_target(who, merged) if who else None
+            if who and (target is None or target["kind"] != "person"):
+                continue
+            user_id = target["id"] if target else None
+            if user_id in seen:
+                continue
+            seen.add(user_id)
+            items, task_ids = [], set()
+            for item in _ai_dicts(raw.get("items")):
+                found = _parse_target(item.get("task"), merged)
+                if found is None or found["kind"] != "task" or found["id"] in task_ids or len(items) >= BRIEF_ITEMS_MAX:
+                    continue
+                status = text_of(item.get("status"), BRIEF_STATUS_MAX)
+                action = text_of(item.get("action"), BRIEF_ACTION_MAX)
+                if not (status or action):
+                    continue
+                task_ids.add(found["id"])
+                t = merged["tasks"][found["id"]]
+                items.append({"task": found["id"], "tid": task_identity(t), "fp": action_fingerprint(t),
+                              "status": status, "action": action})
+            summary = text_of(raw.get("summary"), BRIEF_PERSON_MAX, prose=True)
+            if not (summary or items):
+                continue
+            member = _row_by(merged["members"], user_id) if user_id is not None else None
+            people.append({"id": user_id, "username": (member or {}).get("username") or "",
+                           "summary": summary, "items": items})
+        if not (team or people):
+            return None, 0
+        return {"team": team, "people": people}, masked[0]
 
 def _parse_target(value, data):
-    """AI が書いた対象の ID(T12・P3・S5・O2)を、推奨アクションの対象にする。実在しなければ None。"""
+    """AI が書いた ID(T12・P3・S5・O2)を、対象 {kind, id, label} にする。実在しなければ None。"""
     text = _id_text(value)
     match = re.fullmatch(r"([TPSO])\s*(\d+)", text)
     if not match:
@@ -14834,29 +14743,6 @@ def _parse_target(value, data):
                 if s else None)
     op = _row_by(data["skills"]["operations"], number, "operation_id")
     return {"kind": "operation", "id": number, "label": op["name"]} if op else None
-
-def _target_numbers(target, data):
-    """対象のコードの数値(AI が根拠の数値を書かなかった・使えなかったとき)。"""
-    kind, target_id = target.get("kind"), target.get("id")
-    if kind == "task":
-        t = data["tasks"].get(target_id)
-        if t is None:
-            return []
-        numbers = ["状態 {}".format(t["status"])]
-        if t["due_date"]:
-            numbers.append("期限 {}".format(_analysis_date(t["due_date"], data)))
-        return numbers
-    if kind == "person":
-        row = _row_by(data["abilities"]["rows"], target_id, "user_id")
-        return (["進行中 {}件".format(row["doing"]), "未完了 {}件".format(row["task_open"]),
-                 "負荷 {}h/月".format(row["load_h"])] if row else [])
-    if kind == "skill":
-        s = _row_by(data["skills"]["skills"], target_id, "skill_id")
-        return ["保有者 {}名".format(s["holder_count"])] if s else []
-    if kind == "operation":
-        op = _row_by(data["skills"]["operations"], target_id, "operation_id")
-        return ["対応できる人 {}名".format(op["capable_count"])] if op else []
-    return []
 
 def run_ai_analysis(data, progress=None):
     """collect_analysis の結果を材料に AI で分析し、保存する結果(dict)を返す(DB は読み取りのみ)。
@@ -14970,7 +14856,7 @@ def start_ai_analysis(app, args):
 # 「分析の後に追加」(分析の後に増えた項目)を入れる。
 # 分析の後に判定の材料が変わった項目(後のコメント・状態の変更・コメントの書き換え・成果の書き直しなど)は、
 # 保存した指紋(fp)と今の材料の指紋を比べて見つけ、AI の判定を使わずに ai_state を「分析の後に変更あり」にする
-# (マネージャーのコメントは「未判定」として要フォロー・ルールの推奨アクションから外す。返信が無いものは
+# (マネージャーのコメントは「未判定」として要フォロー・マネージャーの対応の候補(9-4)から外す。返信が無いものは
 # アプリの判定どおり「返信なし」。成果・進捗記載の書き直し案は出さない。課題・相談は印を付けて残す)。
 
 AI_STATE_UNREAD = "未読込"
@@ -15075,10 +14961,10 @@ def issue_fingerprint(t):
     return _fingerprint(t["title"], t["description"], [(c["id"], c["body"]) for c in t["comments"]], t["status"])
 
 def action_fingerprint(t):
-    """推奨アクションの対象のタスクの材料(状態・期限・担当者・コメント・状態の変更・計画の手順)の指紋。
+    """AI が書いたエグゼクティブサマリーのタスクの材料(状態・期限・担当者・コメント・状態の変更・計画の手順)の指紋。
 
     分析の後にタスクが完了した・コメントに返信が来た・期限や担当者が変わった・計画を立てた・手順を完了にしたものは、
-    保存した推奨アクションに「分析の後に変更あり」の印を付ける(もう不要な催促をそのまま勧めないように。_checked_action)。
+    保存した AI の文を使わない(もう不要な催促をそのまま勧めないように。_stored_brief)。
     計画の手順はあるときだけ含める(手順の無いタスクの指紋は、計画の無かった以前の版と同じ)。
     """
     values = [t["status"], t["due_date"], sorted(t["assignee_ids"]),
@@ -15346,48 +15232,48 @@ def apply_ai_result(data, stored):
     # 担当者のいないタスクを読んだ結果(チームのまとめの材料)
     data["ai_other_notes"] = _str_list(stored.get("other_notes"))
 
-    # ② スキル・まとめ・推奨アクション(箇条書きの値は文字列のリストに整える)
+    # ② スキル・まとめ・エグゼクティブサマリー(箇条書きの値は文字列のリストに整える)
     data["skills"]["ai"] = _str_lists(stored.get("skills"), SKILLS_AI_KEYS)
     team = _dict_or_empty(stored.get("team"))
-    data["ai_summary"] = _str_lists(team.get("summary"), SUMMARY_KEYS)
-    data["ai_brief"] = _ai_text(team.get("brief"), BRIEF_MAX)   # マネージャーへの文章(以前の版の結果には無い)
-    data["ai_actions"] = ([_checked_action(dict(a, numbers=_str_list(a.get("numbers"))), data)
-                           for a in _ai_dicts(stored.get("actions"))]
-                          if stored.get("actions_source") == "ai" else None)
-    # ルールの推奨アクションも AI の判定を反映した集計から選び直す
-    data["actions"] = rule_actions(data)
+    data["ai_brief"] = _stored_brief(team.get("brief"), data)   # AI が書いたエグゼクティブサマリー(9-10)
     return data
 
-def _checked_action(action, data):
-    """保存した AI の推奨アクションの対象が今もあるかを確かめる(無い・別のものになっていれば target に stale)。
+def _stored_brief(value, data):
+    """保存した AI のエグゼクティブサマリー(AnalysisRun.take_brief の形)を、今の集計に結び付ける。
 
-    タスクの ID は削除した後に別のタスクに再利用されることがあるため、分析のときのタスクの印(tid)と比べる
-    (stale はエグゼクティブサマリーで対象の後ろに書く。9-10)。分析の後にタスクの材料が変わったもの
-    (完了した・コメントに返信が来たなど。保存した指紋 fp と比べる)も「分析の後に変更あり」にする。
-    target が無い・辞書でない(手で書き換えたファイルなど)ときは、対象なしとして表示する(画面を 500 にしない)。
+    以前の版の結果(文章だけ〔文字列〕)・形の違うものは使わない(None。エグゼクティブサマリーは今の集計で書く)。
+    分析の後にいなくなった人(同じ ID の別の人を含む)の章と、無くなったタスク(同じ ID の別のタスクを含む)の文は除く。
+    分析の後に材料が変わったタスク(完了した・コメントが増えた・期限や担当者が変わったなど。指紋 fp で比べる)の文も
+    使わず(今の状況と合わないことがあるため)、タスクの名前を stale に残す(エグゼクティブサマリーにその旨を書く)。
+
+    戻り値: {"team": 文章, "people": {メンバーID〔メンバーの担当でないタスクの章は None〕: {"summary": 文章,
+    "items": {タスクID: {"status", "action"}}}}, "stale": [「タスク名」]}。
     """
-    target = action.get("target") if isinstance(action.get("target"), dict) else {"kind": None, "label": ""}
-    kind, target_id = target.get("kind"), target.get("id")
-    stale = None
-    if kind == "task":
-        t = data["tasks"].get(target_id)
-        if t is None:
-            stale = "対象のタスクは削除されたか、期間の対象外です"
-        elif target.get("tid") and target["tid"] != task_identity(t):
-            stale = AI_STATE_CHANGED + "（同じIDの別のタスクです）"
-        elif _changed(target.get("fp"), action_fingerprint(t)):
-            stale = AI_STATE_CHANGED
-    elif kind == "person":
-        member = _row_by(data["members"], target_id)
-        if member is None:
-            stale = "対象のメンバーは分析の対象外です"
-        elif target.get("username") and target["username"] != member.get("username"):
-            stale = AI_STATE_CHANGED + "（同じIDの別のメンバーです）"
-    elif target_id is not None and not _is_int(target_id):
-        stale = "対象を読み取れません"
-    if stale is None:
-        return dict(action, target=target)
-    return dict(action, target=dict(target, stale=stale))
+    if not isinstance(value, dict):
+        return None
+    people, stale = {}, []
+    for raw in _ai_dicts(value.get("people")):
+        user_id = raw.get("id")
+        if user_id is not None:
+            member = _row_by(data["members"], user_id) if _is_int(user_id) else None
+            if member is None or (raw.get("username") and raw["username"] != member.get("username")):
+                continue
+        items = {}
+        for item in _ai_dicts(raw.get("items")):
+            t = data["tasks"].get(item["task"]) if _is_int(item.get("task")) else None
+            if t is None or (item.get("tid") and item["tid"] != task_identity(t)):
+                continue
+            if _changed(item.get("fp"), action_fingerprint(t)):
+                name = _quote_task(t)
+                if name not in stale:
+                    stale.append(name)
+                continue
+            status = _ai_text(item.get("status"), BRIEF_STATUS_MAX)
+            action = _ai_text(item.get("action"), BRIEF_ACTION_MAX)
+            if status or action:
+                items[t["id"]] = {"status": status, "action": action}
+        people[user_id] = {"summary": _ai_text(raw.get("summary"), BRIEF_PERSON_MAX), "items": items}
+    return {"team": _ai_text(value.get("team"), BRIEF_TEAM_MAX), "people": people, "stale": stale}
 
 def ai_result_matches(stored, period):
     """保存した結果の期間が、表示している期間と同じか(開始日・終了日で比べる)。"""
@@ -15427,7 +15313,6 @@ def _ai_result_summary(stored):
         "unread_parts": parts,
         # 読み込めなかった呼び出しの回数(中止したため行わなかった呼び出しをまとめた1件は、その回数)
         "unread_calls": sum(_int_value(u.get("calls")) or 1 for u in parts),
-        "actions_source": stored.get("actions_source"),
         # 続けて失敗したため途中で中止したときの説明(中止しなかった結果・以前の版の結果には無い)
         "aborted": str(stored.get("aborted") or ""),
     }
@@ -15487,19 +15372,20 @@ def analysis_status():
     return jsonify(ai_analysis_status())
 
 # ==== 9-10. AI分析: マネージャーダッシュボードのまとめ(エグゼクティブサマリー) =======================
-# マネージャーダッシュボードの一番上に、マネージャーが今対応することを1つの文章にまとめて表示する
+# マネージャーダッシュボードの一番上に、マネージャーの対応が必要なところだけをまとめて表示する
 # (表示だけ。AI分析の結果を見るのはここだけ。以前の項目ごとの表の画面はなくした)。
-#   期間 : 保存した AI の結果があればその期間(AI の推奨アクションをそのまま出すため)、無ければ既定の直近30日
-#   文章 : 時点・人数と要対応の件数の文 → いま対応すること(今すぐ対応が要る種類の推奨アクションだけ)を、箇条書き・
-#          番号にせず、マネージャーへの文章で書く。AI の結果に AI が書いた文章(ai_brief)があればそれ、無ければ
-#          推奨アクション(AI の結果があれば AI が選んだもの、無ければ集計のルールで選んだもの)を「まず、〜してください。
-#          理由。」「次に、…」の文でつなぐ(1件ごとに行を分ける)。急がない改善と状況の説明は出さない
+#   期間   : 保存した AI の結果があればその期間、無ければ既定の直近30日
+#   並び   : 一番上に「チーム全体」(対応が必要な人・タスクの数、内訳の印、とくに注意するところ)、その下にヒト別の章
+#            (対応が必要なタスクのある人・負荷が高い人だけ。急ぐ人から)。メンバーの担当でないタスクは最後の章
+#   章の中 : タスクごとに1項目(同じタスクの期限超過・計画の遅れ・記載がないなどは1つにまとめる)。種類の印・状況・
+#            担当者の最後の進捗の記載・マネージャーがすること。複数担当のタスクは、それぞれの人の章に出す。
+#            計画なしだけのタスクが2件以上ある人は、1つの項目にまとめる。うまく進んでいるタスク・人は書かない
+#   AI     : AI の結果を反映したときは、AI が抜き出した課題・相談(未完了のタスク)も項目にし、AI が書いたエグゼクティブ
+#            サマリー(ai_brief。チーム全体の状況・その人の要点・タスクごとの状況と対応)があれば、その文を使う。
+#            AI が書かなかった要対応のタスクは集計のルールの書き方で出す(漏れを出さない)。分析の後に材料が変わった
+#            タスクは、AI の文を使わず今の集計で書く(_stored_brief)
+# 急がない改善(業務・スキルの偏り・成果や進捗の書き方)と、状況の説明(完了数・成果の合計など)は出さない。
 # 「AIで分析」はダッシュボードから実行する(既定の直近30日。終わるとダッシュボードを読み直して表示する)。
-
-SUMMARY_REASON_MAX = 200   # 文章の材料の無い推奨アクション(以前の版で保存した結果)の理由の文字数(長ければ「…」)
-# いま対応することの文のつなぎ(1件目・2件目・最後〔3件以上のとき〕。3件目からはこの順に使い回す。1件だけなら付けない)
-SUMMARY_FIRST, SUMMARY_SECOND, SUMMARY_LAST = "まず、", "次に、", "最後に、"
-SUMMARY_MIDDLE = ("また、", "さらに、", "あわせて、", "続いて、")
 
 def _summary_period(stored, today):
     """まとめの期間: 保存した AI の結果の期間(読めて正しければ)、無ければ既定の直近N日。"""
@@ -15510,139 +15396,256 @@ def _summary_period(stored, today):
             return period
     return analysis_period({}, today)
 
-# エグゼクティブサマリーの「いま対応すること」に出す推奨アクションの種類(今すぐ対応が要るもの)。急がない改善
+# エグゼクティブサマリーに出す候補(9-4)の種類(今すぐ対応が要るもの。チーム全体の内訳もこの順)。急がない改善
 # (業務・スキルの偏り・成果や進捗の書き方)は出さない
 URGENT_ACTION_CATEGORIES = ("overdue", "manager_comment", "plan_delay", "stale", "due_soon", "plan_missing", "hold",
                             "load")
-# 「いま対応すること」でも種類ごとの上限(ACTION_CAPS)までにする種類(計画を使い始めたばかりの環境で、計画の遅れ・
-# 計画なしばかりにならないように。19 章)
-URGENT_CAPPED_CATEGORIES = ("plan_delay", "plan_missing")
+SUMMARY_ISSUE = "issue"   # AI が抜き出した課題・相談(項目の種類のキー)
+# 種類の印の色(Bootstrap の badge のクラス)
+SUMMARY_TAG_CLASSES = {
+    "overdue": "bg-danger", "manager_comment": "bg-info text-dark", "plan_delay": "bg-warning text-dark",
+    "stale": "bg-warning text-dark", "due_soon": "bg-warning text-dark", "plan_missing": "bg-secondary",
+    "hold": "bg-secondary", "load": "bg-dark", SUMMARY_ISSUE: "bg-primary",
+}
+# 項目の左の線の色(その項目のいちばん急ぐ種類で決める。期限超過は赤、保留・計画なし・負荷は灰色、そのほかは黄)
+SUMMARY_LEVELS = {"overdue": "danger", "plan_missing": "secondary", "hold": "secondary", "load": "secondary"}
+SUMMARY_LEVEL_DEFAULT = "warning"
+# 同じタスクで、その種類の「マネージャーがすること」に含まれるため書かない種類(期限超過の「新しい期限と残りの作業を
+# 確認する」は、計画・記載・着手の確認を含む)
+SUMMARY_ABSORBS = {"overdue": ("plan_delay", "stale", "due_soon", "plan_missing")}
+SUMMARY_NO_ASSIGNEE = "担当者を決めて、"   # 有効な担当者のいないタスクの「マネージャーがすること」の前に付ける
+SUMMARY_ISSUE_DO = "課題・相談の内容を確認して、支援や判断をする"
+SUMMARY_ISSUES_PER_TASK = 2   # 1件のタスクの状況に書く課題・相談の数
+# 集計のルールの候補に無いタスク(AI が抜き出した課題・相談だけ・AI だけが挙げたもの)の並び順の点数
+# (記載がない〔70〜〕と期限が近いのに未着手〔65〜〕の間)
+SUMMARY_ISSUE_SCORE = 68
+SUMMARY_OTHER_NAME = "メンバーの担当でないタスク"   # 最後の章(担当者なし・マネージャーだけが担当・無効化した人だけが担当)
+SUMMARY_NAMES_MAX = 3      # チーム全体の文に挙げる人・タスクの数
+SUMMARY_STALE_MAX = 5      # 分析の後に変わったタスクとして名前を挙げる数
 
-def _cap_urgent(actions):
-    """URGENT_CAPPED_CATEGORIES の種類を、種類ごとの上限(ACTION_CAPS)までにする(順番はそのまま)。"""
-    used, out = {}, []
-    for action in actions:
-        category = action.get("category")
-        if category in URGENT_CAPPED_CATEGORIES:
-            used[category] = used.get(category, 0) + 1
-            if used[category] > ACTION_CAPS[category]:
-                continue
-        out.append(action)
+def _sentence(text):
+    """文の終わりに「。」を付ける(「。」「！」「？」で終わっていれば付けない。空ならそのまま。括弧で終わる文
+    〔…（期限超過 3営業日）〕にも付けて、次の文とつながらないようにする)。"""
+    text = str(text or "").strip()
+    return text if not text or text.endswith(("。", "！", "？", "!", "?")) else text + "。"
+
+def _summary_signals(data):
+    """要対応の材料: 集計のルールの候補(_action_candidates)のうち、今すぐ対応が要る種類のもの(点数の高い順)。
+
+    戻り値: ({タスクID: [候補]}, {メンバーID: 負荷の候補})。
+    """
+    by_task, load = {}, {}
+    for c in sorted(_action_candidates(data), key=lambda a: -a["score"]):
+        if c["category"] not in URGENT_ACTION_CATEGORIES:
+            continue
+        target = c["target"]
+        if target.get("kind") == "task":
+            by_task.setdefault(target["id"], []).append(c)
+        elif target.get("kind") == "person":
+            load[target["id"]] = c
+    return by_task, load
+
+def _summary_issues(data):
+    """AI が抜き出した課題・相談 {タスクID: [課題・相談]}(未完了のタスクで、分析の後に材料が変わっていないものだけ)。"""
+    out = {}
+    for issue in data["progress"].get("issues_ai") or []:
+        t = data["tasks"].get(issue["task_id"])
+        if t is not None and t["is_open"] and not issue.get("changed"):
+            out.setdefault(issue["task_id"], []).append(issue)
     return out
 
-def urgent_actions(data, applied):
-    """「いま対応すること」: AI の推奨アクション(AI の結果を反映したとき)のうち今すぐ対応が要る種類のもの。無ければ、
-    集計のルールの候補のうち今すぐ対応が要る種類のもの(点数の高い順)。どちらも最大 ACTION_MAX 件
-    (計画の遅れ・計画なしは、種類ごとの上限まで。_cap_urgent)。
+def _summary_tag(key, label):
+    return {"key": key, "label": label, "cls": SUMMARY_TAG_CLASSES.get(key, "bg-secondary")}
 
-    戻り値: (アクションの一覧, AI が選んだものか)。
+def _summary_task_item(t, signals, issues, ai_item):
+    """要対応のタスク1件の項目(種類の印・状況・最後の進捗の記載・マネージャーがすること)。
+
+    signals はそのタスクの候補(点数の高い順)、issues は AI が抜き出した課題・相談、ai_item は AI が書いた状況と対応
+    (あれば、その文を使う。最後の進捗の記載は AI が読んだ上での文なので出さない)。
     """
-    if applied:
-        picked = _cap_urgent([a for a in data.get("ai_actions") or [] if a.get("category") in URGENT_ACTION_CATEGORIES])
-        if picked:
-            return picked[:ACTION_MAX], True
-    candidates = sorted((a for a in _action_candidates(data) if a["category"] in URGENT_ACTION_CATEGORIES),
-                        key=lambda a: -a["score"])
-    return _cap_urgent(candidates)[:ACTION_MAX], False
+    tags, facts, dos, absorbed = [], [], [], set()
+    for c in signals:
+        if c["category"] not in [tag["key"] for tag in tags]:
+            tags.append(_summary_tag(c["category"], c["category_label"]))
+        facts.append(_sentence(c["why"]))
+        if c["category"] not in absorbed and c["do"] not in dos:
+            dos.append(c["do"])
+        absorbed.update(SUMMARY_ABSORBS.get(c["category"], ()))
+    for kind in dict.fromkeys(i["kind"] for i in issues):
+        tags.append(_summary_tag(SUMMARY_ISSUE, kind))
+    facts += [_sentence("{}: {}".format(i["kind"], i["text"])) for i in issues[:SUMMARY_ISSUES_PER_TASK]]
+    if issues and not dos:
+        dos.append(SUMMARY_ISSUE_DO)
+    action = "／".join(dos)
+    if action and not t["active_assignee_list"]:
+        action = SUMMARY_NO_ASSIGNEE + action
+    item = {
+        "tasks": [{"id": t["id"], "title": one_line(t["title"], SUMMARY_TITLE_MAX)}],
+        "tags": tags,
+        "level": SUMMARY_LEVELS.get(tags[0]["key"], SUMMARY_LEVEL_DEFAULT) if tags else SUMMARY_LEVEL_DEFAULT,
+        "status": "".join(facts),
+        "last": next((c.get("last") for c in signals if c.get("last")), None),
+        "action": action,
+        "ai": False,
+        "note": "",
+        "score": max([c["score"] for c in signals] or [SUMMARY_ISSUE_SCORE]),
+    }
+    if ai_item:
+        if ai_item["status"]:
+            item["status"], item["last"] = ai_item["status"], None
+        item["action"] = ai_item["action"] or item["action"]
+        item["ai"] = True
+    return item
 
-def _summary_connector(index, count):
-    """いま対応することの index 件目(0から)の文の先頭のつなぎの言葉。"""
-    if count == 1:
-        return ""
-    if index == 0:
-        return SUMMARY_FIRST
-    if index == 1:
-        return SUMMARY_SECOND
-    if index == count - 1:
-        return SUMMARY_LAST
-    return SUMMARY_MIDDLE[(index - 2) % len(SUMMARY_MIDDLE)]
+def _group_plan_missing(items):
+    """計画なしだけの項目が2件以上あれば、1つの項目にまとめる(人ごとの章が計画なしばかりにならないように)。"""
+    only = [i for i in items if [tag["key"] for tag in i["tags"]] == ["plan_missing"] and not i["ai"]]
+    if len(only) < 2:
+        return items
+    grouped = dict(only[0], tasks=[task for i in only for task in i["tasks"]], last=None, note="",
+                   tags=[_summary_tag("plan_missing", "{} {}件".format(only[0]["tags"][0]["label"], len(only)))],
+                   status="ゴールまでの計画（手順と実行予定日）がありません。")
+    return [i for i in items if not any(i is o for o in only)] + [grouped]
 
-def _action_sentence(action, connector):
-    """いま対応することの1件の文(「〜してください。」と理由の文)。
+def _summary_chapters(data, applied):
+    """ヒト別の章(対応が必要な項目のある人だけ。急ぐ人から。メンバーの担当でないタスクの章は最後)。
 
-    分析の後に対象が変わったもの(target.stale)は、分析のときの理由(今の状態と合わないことがある)を書かず、
-    その旨を括弧で付ける。
+    戻り値: (章の一覧 [{user_id, name, summary, rows, task_count, score}], 種類ごとのタスクの数 {種類: 件数},
+    問題が重なっているタスク [(タスクの材料, [種類の名前])〔点数の高い順〕])。
     """
-    target = action.get("target") if isinstance(action.get("target"), dict) else {}
-    stale = target.get("stale")
-    request = str(action.get("request") or "")
-    if request:
-        why = str(action.get("why") or "")
-        text = "{}{}。{}".format(connector, request, why + "。" if why and not stale else "")
-    else:
-        # 文章の材料の無い推奨アクション(以前の版で保存した AI の結果): やること・対象・理由をそのまま書く
-        label = str(target.get("label") or "")
-        text = "{}{}{}。".format(connector, "「{}」について、".format(label) if label else "",
-                                str(action.get("title") or "").rstrip("。"))
-        if action.get("reason") and not stale:
-            text += one_line(str(action["reason"]), SUMMARY_REASON_MAX)
-    if target.get("stale"):
-        text += "（{}）".format(target["stale"])
-    return text
-
-def _with_prose(actions, data):
-    """文章の材料(request・why)の無い推奨アクション(以前の版で保存した AI の結果)に、同じ種類・同じ対象の今の候補
-    (_action_candidates)の材料を使う(今の候補に無ければそのまま。_action_sentence が以前の書き方で書く)。"""
-    if all(action.get("request") for action in actions):
-        return actions
-    fresh = {}
-    for candidate in _action_candidates(data):
-        target = candidate.get("target") or {}
-        if candidate.get("request"):
-            fresh.setdefault((candidate["category"], target.get("kind"), target.get("id")), candidate)
+    members = {m["id"]: m for m in data["members"]}
+    by_task, load = _summary_signals(data)
+    issues = _summary_issues(data) if applied else {}
+    brief = data.get("ai_brief") if applied else None
+    ai_people = brief["people"] if brief else {}
+    ai_any = {}   # {タスクID: AI の文}(その人の章に AI の文が無いとき〔複数担当のもう1人など〕に使う)
+    for person in ai_people.values():
+        for task_id, ai_item in person["items"].items():
+            ai_any.setdefault(task_id, ai_item)
+    chapters, counts, overlaps = {}, {}, []
+    for task_id in dict.fromkeys(list(by_task) + list(issues) + list(ai_any)):
+        t = data["tasks"].get(task_id)
+        if t is None:
+            continue
+        signals, found = by_task.get(task_id, []), issues.get(task_id, [])
+        kinds = list(dict.fromkeys(c["category"] for c in signals)) + ([SUMMARY_ISSUE] if found else [])
+        for kind in kinds:
+            counts[kind] = counts.get(kind, 0) + 1
+        if len(kinds) > 1:
+            overlaps.append((t, list(dict.fromkeys([c["category_label"] for c in signals]
+                                                   + [i["kind"] for i in found]))))
+        owners = [user_id for user_id in t["assignee_ids"] if user_id in members] or [None]
+        for owner in owners:
+            ai_item = (ai_people.get(owner) or {}).get("items", {}).get(task_id) or ai_any.get(task_id)
+            item = _summary_task_item(t, signals, found, ai_item)
+            others = [label for user_id, label in zip(t["assignee_ids"], t["assignee_list"]) if user_id != owner]
+            if owner is None:
+                item["note"] = "担当: {}".format("・".join(others)) if others else "担当者なし"
+            elif others:
+                item["note"] = "共同: {}".format("・".join(others))
+            chapters.setdefault(owner, []).append(item)
+    for user_id, c in load.items():
+        if user_id in members:
+            chapters.setdefault(user_id, []).append({
+                "tasks": [], "tags": [_summary_tag("load", c["category_label"])], "level": SUMMARY_LEVELS["load"],
+                "status": _sentence(c["why"]), "last": None, "action": c["do"], "ai": False, "note": "",
+                "score": c["score"]})
     out = []
-    for action in actions:
-        target = action.get("target") if isinstance(action.get("target"), dict) else {}
-        found = None if action.get("request") else fresh.get((action.get("category"), target.get("kind"),
-                                                               target.get("id")))
-        out.append(dict(action, request=found["request"], why=found["why"]) if found else action)
-    return out
+    for owner, items in chapters.items():
+        rows = sorted(_group_plan_missing(items), key=lambda i: -i["score"])
+        out.append({
+            "user_id": owner,
+            "name": "{}さん".format(members[owner]["name"]) if owner is not None else SUMMARY_OTHER_NAME,
+            "summary": (ai_people.get(owner) or {}).get("summary") or "",
+            "rows": rows,
+            "task_count": len({task["id"] for i in rows for task in i["tasks"]}),
+            "overdue": sum(1 for i in rows if any(tag["key"] == "overdue" for tag in i["tags"])),
+            "score": max(i["score"] for i in rows),
+        })
+    out.sort(key=lambda c: (c["user_id"] is None, -c["score"], c["name"]))
+    return out, counts, overlaps
 
-def actions_prose(actions):
-    """いま対応すること(推奨アクションの一覧)を、つなぎの言葉で並べた文章にする(1件ごとに行を分ける)。"""
-    return "\n".join(_action_sentence(action, _summary_connector(index, len(actions)))
-                     for index, action in enumerate(actions))
+def _summary_count_tags(chapters, counts):
+    """チーム全体の内訳の印(種類ごとのタスクの数と、負荷が高い人の数。1件のタスクに複数の種類が重なることがある)。"""
+    tags = [_summary_tag(key, "{} {}件".format(ACTION_CATEGORY_LABELS[key], counts[key]))
+            for key in URGENT_ACTION_CATEGORIES if counts.get(key)]
+    if counts.get(SUMMARY_ISSUE):
+        tags.append(_summary_tag(SUMMARY_ISSUE, "課題・相談（AIが抽出） {}件".format(counts[SUMMARY_ISSUE])))
+    loaded = sum(1 for c in chapters if c["user_id"] is not None
+                 and any(tag["key"] == "load" for i in c["rows"] for tag in i["tags"]))
+    if loaded:
+        tags.append(_summary_tag("load", "負荷が月の出勤時間以上の人 {}名".format(loaded)))
+    return tags
 
-def _brief_stale_note(actions):
-    """AI の文章に付ける文: 分析の後に対象が変わった推奨アクションの対象を挙げる(無ければ空文字)。"""
-    names = []
-    for action in actions:
-        target = action.get("target") if isinstance(action.get("target"), dict) else {}
-        if target.get("stale"):
-            name = "「{}」".format(target["label"]) if target.get("label") else "対象"
-            if name not in names:
-                names.append(name)
-    return "なお、分析の後に{}の状況が変わっています。".format("・".join(names)) if names else ""
+def _summary_team_lines(data, chapters, overlaps, with_highlights):
+    """チーム全体の文(対応が必要な人・タスクの数 → とくに注意するところ〔with_highlights のとき〕)。"""
+    if not chapters:
+        return ["いま、マネージャーの対応が必要なものはありません。"]
+    people = [c for c in chapters if c["user_id"] is not None]
+    task_ids = {task["id"] for c in chapters for i in c["rows"] for task in i["tasks"]}
+    other = next((c["task_count"] for c in chapters if c["user_id"] is None), 0)
+    parts = (["メンバー {}名のうち {}名".format(len(data["members"]), len(people))] if people else []) + (
+        ["タスク {}件".format(len(task_ids))] if task_ids else [])
+    lines = ["マネージャーの対応が必要なのは、{}です{}。".format(
+        "・".join(parts), "（{} {}件を含む）".format(SUMMARY_OTHER_NAME, other) if other and people else
+        "（どれも{}）".format(SUMMARY_OTHER_NAME) if other else "")]
+    if with_highlights:
+        late = sorted((c for c in people if c["overdue"]), key=lambda c: -c["overdue"])
+        if late:
+            lines.append("期限を過ぎたタスクがあるのは、{}{}です。".format(
+                "・".join("{}（{}件）".format(c["name"], c["overdue"]) for c in late[:SUMMARY_NAMES_MAX]),
+                "ほか{}名".format(len(late) - SUMMARY_NAMES_MAX) if len(late) > SUMMARY_NAMES_MAX else ""))
+        if overlaps:
+            lines.append("問題が重なっているタスクは、{}{}です。".format(
+                "、".join("{}（{}）".format(_quote_task(t), "・".join(labels))
+                          for t, labels in overlaps[:SUMMARY_NAMES_MAX]),
+                "ほか{}件".format(len(overlaps) - SUMMARY_NAMES_MAX) if len(overlaps) > SUMMARY_NAMES_MAX else ""))
+    return lines
 
-def executive_summary_text(data, period_label, applied):
-    """エグゼクティブサマリーの文章: マネージャーが今対応すること(要対応の件数の文と、いま対応することの文章)。
+def executive_summary(data, period_label, applied):
+    """エグゼクティブサマリー(表示用の値): マネージャーの対応が必要なところだけを、チーム全体 → ヒト別の章にする。
 
-    data は collect_analysis の戻り値(applied なら AI の結果を反映済み〔9-8〕)。いま対応することは、AI の結果に AI が
-    書いたマネージャーへの文章(ai_brief)があればそれ(分析の後に対象が変わったものがあれば、その旨の文を付ける)、
-    無ければ urgent_actions を actions_prose の文章にしたもの。
+    data は collect_analysis の戻り値(applied なら AI の結果を反映済み〔9-8〕)。
+    戻り値: {"head": 時点・人数・期間, "lines": チーム全体の文の一覧, "counts": 内訳の印の一覧,
+    "ai_text": AI が書いたチーム全体の状況(無ければ空), "stale": 分析の後に変わったタスクの案内(無ければ空),
+    "ai_missing": AI の結果を反映したのに AI のエグゼクティブサマリーが無いか(以前の版の結果・チームのまとめの
+    呼び出しの失敗など。画面にその旨を出す), "people": ヒト別の章の一覧(_summary_chapters)}。
     """
-    progress = data["progress"]["team"]
-    heavy = [r for r in data["abilities"]["rows"] if _over_capacity(r)]
-    counts = (("期限超過", progress["overdue"], "件"), ("期限が近いのに未着手", progress["due_soon"], "件"),
-              ("進行中なのに記載がない", progress["stale"], "件"),
-              # 計画の遅れ(遅れの手順のあるタスク)・計画なし(19 章。数え方は 9-3)
-              ("計画の遅れ", progress.get("plan_delay", 0), "件"), ("計画なし", progress.get("plan_missing", 0), "件"),
-              ("担当者の返信がないマネージャーのコメント", progress["mc_no_reply"], "件"), ("保留", progress["hold"], "件"),
-              ("負荷が月の出勤時間以上の人", len(heavy), "名"))
-    shown = ["{} {}{}".format(label, n, unit) for label, n, unit in counts if n]
-    head = "{} 時点（メンバー {}名・集計の期間: {}）で、{}".format(
-        data["now"].strftime("%Y/%m/%d %H:%M"), len(data["members"]), period_label,
-        "すぐに対応が必要なものは、{}です。".format("、".join(shown)) if shown else "すぐに対応が必要なものはありません。")
-    actions, _by_ai = urgent_actions(data, applied)
-    brief = data.get("ai_brief") if applied else ""
-    if brief:
-        body = "\n".join(x for x in (brief, _brief_stale_note(actions)) if x)
-    else:
-        body = actions_prose(_with_prose(actions, data))
-    return head + ("\n\n" + body if body else "")
+    chapters, counts, overlaps = _summary_chapters(data, applied)
+    brief = data.get("ai_brief") if applied else None
+    ai_text = brief["team"] if brief else ""
+    stale = ""
+    if brief and brief["stale"]:
+        names = brief["stale"]
+        stale = "分析の後に{}{}の状況が変わったため、今の集計で書いています（もう一度「AIで分析」をすると、AI の分析に反映されます）。".format(
+            "・".join(names[:SUMMARY_STALE_MAX]),
+            "ほか{}件".format(len(names) - SUMMARY_STALE_MAX) if len(names) > SUMMARY_STALE_MAX else "")
+    return {
+        "head": "{} 時点（メンバー {}名・集計の期間: {}）".format(
+            data["now"].strftime("%Y/%m/%d %H:%M"), len(data["members"]), period_label),
+        "lines": _summary_team_lines(data, chapters, overlaps, with_highlights=not ai_text),
+        "counts": _summary_count_tags(chapters, counts),
+        "ai_text": ai_text,
+        "stale": stale,
+        "ai_missing": bool(applied and brief is None),
+        "people": chapters,
+    }
+
+SUMMARY_UNREAD_MAX = 3   # AI が読めなかった呼び出しとして、名前と理由を挙げる数
+
+def _summary_unread_note(result):
+    """AI の分析で読めなかった呼び出しの案内(無ければ空)。result は保存した結果の見出し(_ai_result_summary)。"""
+    parts = result["unread_parts"]
+    if not parts:
+        return ""
+    shown = "、".join("{}: {}".format(one_line(str(p.get("label") or ""), 60), one_line(str(p.get("reason") or ""), 100))
+                     for p in parts[:SUMMARY_UNREAD_MAX])
+    return "AIの呼び出しのうち {}回は読み込めませんでした（{}{}）。読めなかったところは、アプリの集計で書いています。".format(
+        result["unread_calls"], shown,
+        "、ほか{}件".format(len(parts) - SUMMARY_UNREAD_MAX) if len(parts) > SUMMARY_UNREAD_MAX else "")
 
 def dashboard_analysis_summary():
-    """マネージャーダッシュボードの「エグゼクティブサマリー」の表示用の値(文章・AI の結果の状況・実行中の状態)。"""
+    """マネージャーダッシュボードの「エグゼクティブサマリー」の表示用の値(まとめ・AI の結果の状況・実行中の状態)。"""
     now = _now()
     stored, _error = load_ai_analysis_result()
     period = _summary_period(stored, now.date())
@@ -15657,7 +15660,8 @@ def dashboard_analysis_summary():
         label = "{}（{}〜{}）".format(period["label"], period["start"].strftime("%Y/%m/%d"),
                                     period["end"].strftime("%Y/%m/%d"))
     return {
-        "text": executive_summary_text(data, label, applied),
+        "summary": executive_summary(data, label, applied),
+        "ai_note": _summary_unread_note(ai["result"]) if applied else "",
         "applied": applied,
         "ai": ai,
         "run": ai_analysis_status(),
@@ -15674,7 +15678,7 @@ def dashboard_analysis_summary_safe():
     except Exception:
         db.session.rollback()
         current_app.logger.exception("マネージャーダッシュボードのエグゼクティブサマリーを作れませんでした")
-        return {"text": "", "applied": False, "ai": None, "run": None, "ai_configured": ai_is_configured(),
+        return {"summary": None, "ai_note": "", "applied": False, "ai": None, "run": None, "ai_configured": ai_is_configured(),
                 "ai_status": ai_status_label(), "default_days": ANALYSIS_DEFAULT_DAYS,
                 "error": "AI分析のまとめを作れませんでした（内容はサーバーのログに記録しました）。"}
 
