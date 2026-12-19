@@ -2040,11 +2040,93 @@ def env_feature_rows(features):
     return [{"key": key, "label": label, "help": help_text, "parent": parent, "on": bool(features.get(key))}
             for key, label, help_text, parent in ENV_FEATURES]
 
+# ==== 2-9. メンバーの上部のメニューに出す項目(環境ごと) ============================================
+# admin がシステム管理の「環境」の「メンバーのメニュー」で、メンバー(マネージャーでない人)の上部のメニューに出す項目を
+# 選ぶ(環境の一覧〔instance/environments.json〕の各環境の member_nav: {キー: true/false})。マネージャーのメニューは変えない。
+# メニューに出さないだけで、画面は今までどおり使える(ダッシュボードのリンクなどから開ける。機能ごと使わないときは
+# 「使う機能」〔2-8〕)。ただし「スキル」(メンバー本人のスキルだけを見る画面。8-x)はこのメニューから開く画面のため、
+# 出さないときは開けない(404)。
+# 使う機能(2-8)で使わない機能の項目は、選んでいても出さない。member_nav の無い環境(以前の環境)・書かれていない項目は
+# 既定(「スキル」だけ出さない。今までと同じメニュー)。
+
+MEMBER_NAV_DASHBOARD = "dashboard"
+MEMBER_NAV_TASKS = "tasks"
+MEMBER_NAV_ROUTINE = "routine"
+MEMBER_NAV_LEAVES = "leaves"
+MEMBER_NAV_MY_SKILLS = "my_skills"
+
+# (キー, 名前, 説明, その項目の機能〔2-8。無ければ None〕, 既定で出すか)。この順に画面に並べる
+MEMBER_NAV_ITEMS = (
+    (MEMBER_NAV_DASHBOARD, "ダッシュボード", "個人ダッシュボード（自分のタスク・今日の定型業務など）", None, True),
+    (MEMBER_NAV_TASKS, "タスク", "タスクの一覧・詳細", FEAT_TASKS, True),
+    (MEMBER_NAV_ROUTINE, "定型・定期業務", "定型・定期業務の一覧", FEAT_ROUTINE, True),
+    (MEMBER_NAV_LEAVES, "出勤表", "出勤表と年休", FEAT_LEAVES, True),
+    (MEMBER_NAV_MY_SKILLS, "スキル",
+     "メンバー本人のスキルだけ（到達度・育成計画・到達度の変更の記録）を見る画面。読むだけ。出さないときは画面も開けません",
+     FEAT_SKILLS, False),
+)
+MEMBER_NAV_KEYS = tuple(item[0] for item in MEMBER_NAV_ITEMS)
+MEMBER_NAV_LABELS = {item[0]: item[1] for item in MEMBER_NAV_ITEMS}
+MEMBER_NAV_FEATURES = {item[0]: item[3] for item in MEMBER_NAV_ITEMS}
+MEMBER_NAV_FIELD = "member_nav"          # 画面のチェックボックスの名前(値は項目のキー。複数)
+MEMBER_NAV_MARK = "member_nav_shown"     # メンバーのメニューの欄のあるフォームの印
+MY_SKILLS_OFF_MESSAGE = ("この画面は使えません\nこの環境では、メンバーのメニューに「スキル」を出さない設定です。出すときは、"
+                         "固定ローカル管理者（admin）がシステム管理の「環境」の「メンバーのメニュー」で変えられます。")
+
+def normalize_member_nav(value):
+    """メンバーのメニューを整える: {キー: True/False}(すべての項目)。無い・正しくない値は既定(MEMBER_NAV_ITEMS)。"""
+    raw = value if isinstance(value, dict) else {}
+    return {key: (raw.get(key) is not False) if default else (raw.get(key) is True)
+            for key, _label, _help, _feature, default in MEMBER_NAV_ITEMS}
+
+def member_nav_from_form(form):
+    """画面のフォームのメンバーのメニュー(印 MEMBER_NAV_MARK の無い送信は None)。"""
+    if not form.get(MEMBER_NAV_MARK):
+        return None
+    chosen = set(form.getlist(MEMBER_NAV_FIELD))
+    return {key: key in chosen for key in MEMBER_NAV_KEYS}
+
+def env_member_nav(app=None):
+    """この環境のメンバーのメニュー {キー: True/False}(環境の一覧のその環境の行。要求の中では1回だけ読む)。"""
+    if app is None and has_request_context():
+        cached = g.get("_member_nav")
+        if cached is None:
+            entry = env_entry(env_key())
+            cached = g._member_nav = entry["member_nav"] if entry else normalize_member_nav(None)
+        return cached
+    entry = env_entry(env_key(app), app)
+    return entry["member_nav"] if entry else normalize_member_nav(None)
+
+def _member_nav_on(key, nav, features):
+    feature = MEMBER_NAV_FEATURES.get(key)
+    return bool(nav.get(key)) and (feature is None or bool(features.get(feature)))
+
+def member_nav_shown(key):
+    """メンバーの上部のメニューにその項目を出すか(環境の設定で選んでいて、その項目の機能〔2-8〕を使う)。"""
+    return _member_nav_on(key, env_member_nav(), env_features())
+
+def member_nav_names(nav, features):
+    """メンバーのメニューに出す項目の名前(使わない機能の項目は除く)。"""
+    return [MEMBER_NAV_LABELS[key] for key in MEMBER_NAV_KEYS if _member_nav_on(key, nav, features)]
+
+def member_nav_label(nav, features):
+    return "、".join(member_nav_names(nav, features)) or "なし"
+
+def member_nav_rows(nav, features):
+    """メンバーのメニューのチェックボックスの並び [{key, label, help, on, feature_label, feature_on}]。"""
+    rows = []
+    for key, label, help_text, feature, _default in MEMBER_NAV_ITEMS:
+        rows.append({"key": key, "label": label, "help": help_text, "on": bool(nav.get(key)),
+                     "feature_label": ENV_FEATURE_LABELS.get(feature, ""),
+                     "feature_on": feature is None or bool(features.get(feature))})
+    return rows
+
 # 機能ごとの画面: Blueprint ごと(Blueprint の名前 → 機能)と、Blueprint の中の一部の画面(エンドポイント → 機能)。
 # システム設定のタブの保存(system.save_<タブ>)と、定期メールの「メールの宛先」の画面(mail。週報・期限超過通知の
 # どちらかを使う環境)は、タブを出すか(system_tab_enabled。11-3)で確かめる
 FEATURE_BLUEPRINTS = {"tasks": FEAT_TASKS, "routine": FEAT_ROUTINE, "leaves": FEAT_LEAVES, "skills": FEAT_SKILLS,
-                      "weekly": FEAT_WEEKLY, "overdue": FEAT_OVERDUE, "reminder": FEAT_REMINDER}
+                      "weekly": FEAT_WEEKLY, "overdue": FEAT_OVERDUE, "reminder": FEAT_REMINDER,
+                      "myskills": FEAT_SKILLS}
 FEATURE_ENDPOINTS = {
     "manager.gantt_full": FEAT_TASKS,
     "manager.analysis": FEAT_ANALYSIS, "manager.analysis_run": FEAT_ANALYSIS, "manager.analysis_status": FEAT_ANALYSIS,
@@ -7000,7 +7082,18 @@ def member(user_id):
     member = get_or_404(User, user_id)
     if not _is_skill_target(member):
         return flash_redirect(_not_target_message(member), "info", url_for("skills.list_skills"))
+    ctx = member_skill_context(member)
+    return render_template(
+        "skills/member.html",
+        can_edit=current_user.is_manager,
+        undoable=undoable_change_ids(ctx["changes"]),
+        self_view=False,
+        **ctx,
+    )
 
+def member_skill_context(member):
+    """メンバー1人のスキルの画面(skills/member.html)の材料: 区分ごとの到達度・育成計画(業務ごとの必要スキルに対する
+    過不足)・到達度の変更の記録(新しい20件)・今の到達度が自動更新によるものか。"""
     by_type = _skills_by_type(lambda s: s.rating_for(member))
     ratings = {r.skill_id: r for r in SkillRating.query.filter_by(user_id=member.id).all()}
     # 到達度の変更の記録(新しい順)と、今の到達度が自動更新によるもの(8-3)
@@ -7037,21 +7130,39 @@ def member(user_id):
     training = sorted(need.values(), key=lambda e: (e["gap"], e["skill"].skill_type, e["skill"].name))
     doable = sum(1 for row in op_rows if row["can_do"])
 
-    return render_template(
-        "skills/member.html",
-        member=member,
-        by_type=by_type,
-        type_choices=SKILL_TYPE_CHOICES,
-        type_labels=SKILL_TYPE_LABELS,
-        op_rows=op_rows,
-        training=training,
-        doable=doable,
-        op_total=len(op_rows),
-        can_edit=current_user.is_manager,
-        changes=changes,
-        auto_marks=auto_marks_for(member.id, ratings),
-        undoable=undoable_change_ids(changes),
-    )
+    return {
+        "member": member,
+        "by_type": by_type,
+        "type_choices": SKILL_TYPE_CHOICES,
+        "type_labels": SKILL_TYPE_LABELS,
+        "op_rows": op_rows,
+        "training": training,
+        "doable": doable,
+        "op_total": len(op_rows),
+        "changes": changes,
+        "auto_marks": auto_marks_for(member.id, ratings),
+    }
+
+# ---- 8-x. メンバーの「スキル」の画面(本人のスキルだけ。メンバーのメニュー〔2-9〕に「スキル」を出す環境だけ) ----
+# メンバーは自分の到達度・育成計画・到達度の変更の記録だけを見る(読むだけ)。ほかの人のスキル・スキルマップ・到達度の
+# 編集・自動更新の取り消し・変更の履歴の画面はマネージャーだけ(skills_bp)。マネージャーが書いたメモ(到達度のメモ・
+# マネージャーの変更の理由)は出さない(マネージャーだけが見る前提で書かれているため)。スキル管理を使わない環境(2-8)は 404。
+myskills_bp = Blueprint("myskills", __name__, url_prefix="/my-skills")
+
+@myskills_bp.route("/", endpoint="index")
+@login_required
+def my_skills():
+    """メンバーの「スキル」の画面(本人のスキルだけ)。マネージャーはスキル管理の対象外のため、スキルマップへ。"""
+    if current_user.is_manager:
+        return flash_redirect("マネージャーはスキル管理の対象外です。メンバーのスキルはスキルマップで見られます。", "info",
+                              url_for("skills.list_skills"))
+    if not member_nav_shown(MEMBER_NAV_MY_SKILLS):
+        abort(404, description=MY_SKILLS_OFF_MESSAGE)
+    me = current_user._get_current_object()
+    if not _is_skill_target(me):
+        abort(404)
+    return render_template("skills/member.html", can_edit=False, undoable=set(), self_view=True,
+                           **member_skill_context(me))
 
 @skills_bp.route("/member/<int:user_id>/edit", methods=["GET", "POST"])
 def edit_member(user_id):
@@ -18671,6 +18782,7 @@ BLUEPRINTS = (
     routine_bp,
     leaves_bp,
     skills_bp,
+    myskills_bp,
     # マネージャーダッシュボード(AI分析〔9 章〕の実行・状態の URL も同じ Blueprint)
     manager_bp,
     departments_bp,
@@ -19090,6 +19202,7 @@ def _new_app(env=None, shared_instance=None):
         return {"app_name": app.config.get("APP_NAME") or "WorkPallet", "submit_token": submit_token,
                 "env_nav": env_nav_context(), "admin_url": admin_nav_url(),
                 "feature_enabled": feature_enabled, "has_system_settings": has_system_settings,
+                "member_nav_shown": member_nav_shown,   # メンバーの上部のメニューに出す項目(2-9)
                 "task_list_url": task_list_url}   # タスク一覧(最後に開いた条件。15 章)
 
     # 送信された入力が大きすぎる(フォームが MAX_FORM_MEMORY_SIZE を超えた)ときは、英語の既定の画面ではなく
@@ -22611,7 +22724,8 @@ def clean_env_name(value):
 
 def _default_env(key):
     return {"key": key, "name": MAIN_ENV_DEFAULT_NAME if key == MAIN_ENV_KEY else key, "active": True,
-            "created_at": "", "created_by": "", "features": normalize_env_features(None)}
+            "created_at": "", "created_by": "", "features": normalize_env_features(None),
+            "member_nav": normalize_member_nav(None)}
 
 def _normalize_env_registry(data):
     """読み込んだ環境の一覧を整える(正しくない行は除く。メインの環境は必ず最初に置き、停止しない)。
@@ -22637,6 +22751,7 @@ def _normalize_env_registry(data):
             if isinstance(item.get(field), str):
                 entry[field] = item[field][:64]
         entry["features"] = normalize_env_features(item.get("features"))   # 使う機能(2-8。無ければすべて)
+        entry["member_nav"] = normalize_member_nav(item.get("member_nav"))   # メンバーのメニュー(2-9。無ければ既定)
         envs.append(entry)
     main = [e for e in envs if e["key"] == MAIN_ENV_KEY] or [_default_env(MAIN_ENV_KEY)]
     version = data.get("version")
@@ -22699,6 +22814,7 @@ def write_env_registry(shared, envs, username, expected_version, deleted=None):
     if has_request_context():
         g.pop("_multi_env", None)
         g.pop("_env_features", None)
+        g.pop("_member_nav", None)
     return _normalize_env_registry(data)
 
 def env_registry(app=None):
@@ -23275,6 +23391,7 @@ def envs_tab_context(inputs=None):
                          members=members, last_updated=latest,
                          feature_names=[ENV_FEATURE_LABELS[k] for k in ENV_FEATURE_KEYS if entry["features"][k]],
                          all_features=all(entry["features"].values()),
+                         member_nav_names=member_nav_names(entry["member_nav"], entry["features"]),
                          idle_days=(today - latest.date()).days if latest is not None else None,
                          folder="instance/" if entry["key"] == MAIN_ENV_KEY else "instance/{}/{}/".format(
                              ENVS_DIRNAME, entry["key"])))
@@ -23284,7 +23401,8 @@ def envs_tab_context(inputs=None):
             "name_max": ENV_NAME_MAX, "inputs": inputs, "idle_days": ENV_IDLE_DAYS,
             # 追加の欄の使う機能(2-8。既定はすべて。入力の誤りで再表示するときは入力のまま)
             "new_features": env_feature_rows(inputs.get("features") or normalize_env_features(None)),
-            "feature_field": ENV_FEATURE_FIELD, "feature_mark": ENV_FEATURE_MARK}
+            "feature_field": ENV_FEATURE_FIELD, "feature_mark": ENV_FEATURE_MARK,
+            "member_nav_field": MEMBER_NAV_FIELD, "member_nav_mark": MEMBER_NAV_MARK}
 
 def _env_name_error(name, registry, key=None):
     """環境の名前の誤り(無ければ None)。key は名前を変える環境(その環境の今の名前とは重複にしない)。"""
@@ -23343,7 +23461,8 @@ def create_environment(name, created_by, expected_version, features=None):
             app = dispatcher.build(key)   # instance/envs/<キー>/app.db とテーブルを作る
             entry = {"key": key, "name": name, "active": True,
                      "created_at": datetime.now().strftime("%Y/%m/%d %H:%M"), "created_by": str(created_by)[:64],
-                     "features": normalize_env_features(features)}
+                     "features": normalize_env_features(features),
+                     "member_nav": normalize_member_nav(None)}   # メンバーのメニュー(2-9)は既定から始める
             write_env_registry(shared, registry["envs"] + [entry], created_by, registry["version"])
         except Exception:
             _discard_env_build(dispatcher, key, app, shared)
@@ -23387,8 +23506,9 @@ def _discard_env_build(dispatcher, key, app, shared):
         except OSError:
             current_app.logger.warning("追加に失敗した環境のフォルダ %s を残しました", folder, exc_info=True)
 
-def change_environment(key, expected_version, username, name=None, active=None, features=None):
-    """環境の名前・停止/再開・使う機能(2-8)を変える。戻り値: 変えた後の行。例外は create_environment と同じ(無い環境は KeyError)。"""
+def change_environment(key, expected_version, username, name=None, active=None, features=None, member_nav=None):
+    """環境の名前・停止/再開・使う機能(2-8)・メンバーのメニュー(2-9)を変える。戻り値: 変えた後の行。
+    例外は create_environment と同じ(無い環境は KeyError)。"""
     shared = shared_instance_path()
 
     def change(registry):
@@ -23404,6 +23524,8 @@ def change_environment(key, expected_version, username, name=None, active=None, 
             entry["active"] = bool(active)
         if features is not None:
             entry["features"] = normalize_env_features(features)
+        if member_nav is not None:
+            entry["member_nav"] = normalize_member_nav(member_nav)
         write_env_registry(shared, registry["envs"], username, registry["version"])
         return entry
 
@@ -23585,6 +23707,38 @@ def env_features_page(key):
         message += ("使わない機能（{}）は、この環境のメニュー・画面に出さず、定期メールも送りません。データは消していません"
                     "（使うようにすると元のまま使えます）。".format("、".join(off)))
     return flash_redirect(message, "success", _envs_tab_url())
+
+@admin_bp.route("/envs/<key>/member-nav", methods=["GET", "POST"], endpoint="env_member_nav")
+def env_member_nav_page(key):
+    """環境のメンバーのメニュー(2-9。メンバーの上部のメニューに出す項目)を変える(admin だけ。停止中の環境も変えられる)。
+    GET は選ぶ画面、POST で保存する。一覧が画面を開いた後に変わっていれば保存しない。"""
+    ev = envs_tab_context()
+    entry = _find_env(ev["envs"], key)
+    if entry is None:
+        return _deleted_env_redirect(ev, key)
+    if request.method == "GET":
+        return render_template("admin/env_member_nav.html", ev=ev, e=entry,
+                               rows=member_nav_rows(entry["member_nav"], entry["features"]))
+    nav = member_nav_from_form(request.form)
+    if nav is None:
+        abort(400)
+    if nav == entry["member_nav"]:
+        return flash_redirect("環境「{}」のメンバーのメニューは変わっていません（メニューに出す項目: {}）。".format(
+            entry["name"], member_nav_label(nav, entry["features"])), "info", _envs_tab_url())
+    try:
+        changed = change_environment(key, _form_version(request.form), current_user.username, member_nav=nav)
+    except SettingsConflictError:
+        return flash_redirect(_ENVS_CHANGED.format("メンバーのメニューを変えていません"), "warning", _envs_tab_url())
+    except KeyError:
+        return redirect(url_for("admin.env_member_nav", key=key))   # ほかの操作で削除された(上の案内を出す)
+    except (OSError, SettingsStoreError) as exc:
+        current_app.logger.exception("環境のメンバーのメニューを変えられませんでした")
+        return flash_redirect("環境のメンバーのメニューを変えられませんでした（{}）。".format(exc.__class__.__name__),
+                              "danger", _envs_tab_url())
+    label = member_nav_label(changed["member_nav"], changed["features"])
+    current_app.logger.info("環境のメンバーのメニューを変えました: %s（%s。%s）", key, label, current_user.username)
+    return flash_redirect("環境「{}」のメンバーのメニューを変えました（メニューに出す項目: {}）。マネージャーのメニューは"
+                          "変わりません。".format(changed["name"], label), "success", _envs_tab_url())
 
 @admin_bp.route("/envs/<key>/toggle", methods=["POST"], endpoint="toggle_env")
 def toggle_env(key):

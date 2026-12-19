@@ -31,6 +31,7 @@
     メールの宛先　　　  mail/recipients.html
     システム設定　　　  system/settings.html  system/_skill_ai_tab.html  system/_analysis_tab.html
     システム管理(admin) admin/_layout.html  admin/envs.html  admin/env_delete.html  admin/env_features.html（使う機能）
+                        admin/env_member_nav.html（メンバーのメニュー）
                         admin/settings.html
                         system/_config_tab.html（基本設定のフォーム）  admin/shifts.html  admin/shift_month.html
                         admin/users.html（ユーザー）
@@ -78,20 +79,21 @@
             <a class="nav-link {% if request.blueprint == 'manager' %}active{% endif %}"
                href="{{ url_for('manager.dashboard') }}"><i class="bi bi-graph-up-arrow"></i> マネージャーダッシュボード</a>
           </li>
-          {%- else %}
+          {#- メンバーの項目は、環境のメンバーのメニュー(app.py の 2-9。システム管理で選ぶ)で出すものだけ #}
+          {%- elif member_nav_shown('dashboard') %}
           <li class="nav-item">
             <a class="nav-link {% if request.blueprint == 'main' %}active{% endif %}"
                href="{{ url_for('main.dashboard') }}"><i class="bi bi-speedometer2"></i> ダッシュボード</a>
           </li>
           {%- endif %}
           {#- この環境で使う機能(app.py の 2-8)だけを出す(条件のタグの「-」で前の改行を取り、すべての機能を使う環境の HTML を今までと同じにする) #}
-          {%- if feature_enabled('tasks') %}
+          {%- if feature_enabled('tasks') and (current_user.is_manager or member_nav_shown('tasks')) %}
           <li class="nav-item">
             <a class="nav-link {% if request.blueprint == 'tasks' %}active{% endif %}"
                href="{{ url_for('tasks.list_tasks') }}"><i class="bi bi-list-task"></i> タスク</a>
           </li>
           {%- endif %}
-          {%- if feature_enabled('routine') %}
+          {%- if feature_enabled('routine') and (current_user.is_manager or member_nav_shown('routine')) %}
           <li class="nav-item">
             <a class="nav-link {% if request.blueprint == 'routine' %}active{% endif %}"
                href="{{ url_for('routine.list_routines') }}"><i class="bi bi-arrow-repeat"></i> 定型・定期業務</a>
@@ -123,10 +125,17 @@
             </ul>
           </li>
           {% endif %}
-          {%- if feature_enabled('leaves') %}
+          {%- if feature_enabled('leaves') and (current_user.is_manager or member_nav_shown('leaves')) %}
           <li class="nav-item">
             <a class="nav-link {% if request.blueprint == 'leaves' %}active{% endif %}"
                href="{{ url_for('leaves.calendar_view') }}"><i class="bi bi-calendar-check"></i> 出勤表</a>
+          </li>
+          {%- endif %}
+          {#- メンバーの「スキル」(本人のスキルだけを見る画面。メンバーのメニュー〔2-9〕で出すときだけ。app.py の 8-x) #}
+          {%- if not current_user.is_manager and member_nav_shown('my_skills') %}
+          <li class="nav-item">
+            <a class="nav-link {% if request.blueprint == 'myskills' %}active{% endif %}"
+               href="{{ url_for('myskills.index') }}"><i class="bi bi-mortarboard"></i> スキル</a>
           </li>
           {%- endif %}
           {% if current_user.is_manager %}
@@ -2868,9 +2877,26 @@
 {#=== skills/member.html ===#}
 {% extends "base.html" %}
 {% from "_macros.html" import fmt_date %}
-{% block title %}{{ member.display_name }} のスキル &middot; {{ app_name }}{% endblock %}
+{% block title %}{% if self_view %}スキル{% else %}{{ member.display_name }} のスキル{% endif %} &middot; {{ app_name }}{% endblock %}
 
 {% block content %}
+{#- self_view: メンバー本人の「スキル」の画面(app.py の 8-x。読むだけ。ほかの人・編集・取り消し・変更の履歴の画面と、
+   マネージャーが書いたメモは出さない。空白の「-」はマネージャーの画面の HTML を以前と同じにするため) #}
+{% if self_view %}
+<nav aria-label="breadcrumb">
+  <ol class="breadcrumb">
+    <li class="breadcrumb-item"><a href="{{ url_for('main.dashboard') }}">ダッシュボード</a></li>
+    <li class="breadcrumb-item active">スキル</li>
+  </ol>
+</nav>
+
+<div class="mb-3">
+  <h1 class="h3 mb-1">スキル
+    <span class="text-muted fs-6">{{ member.display_name }}{% if member.department_names %}（{{ member.department_names }}）{% endif %}</span>
+  </h1>
+  <div class="small text-muted"><i class="bi bi-info-circle"></i> 到達度はマネージャーが登録します（タスクの完了からの自動更新もあります）。見直してほしいときは、マネージャーに相談してください。</div>
+</div>
+{% else -%}
 <nav aria-label="breadcrumb">
   <ol class="breadcrumb">
     <li class="breadcrumb-item"><a href="{{ url_for('skills.list_skills') }}">スキルマップ</a></li>
@@ -2889,6 +2915,7 @@
     {% endif %}
   </div>
 </div>
+{%- endif %}
 
 {# 育成計画: 業務ごとの必要スキルに対する過不足 #}
 {% if op_total %}
@@ -2986,7 +3013,7 @@
       <div class="progress mt-1" style="height:6px;">
         <div class="progress-bar bg-{{ s.type_color }}" style="width: {{ (lv / s.max_level * 100) if s.max_level else 0 }}%"></div>
       </div>
-      {% if r and r.note %}<div class="small text-muted mt-1">{{ r.note }}</div>{% endif %}
+      {% if r and r.note and not self_view %}<div class="small text-muted mt-1">{{ r.note }}</div>{% endif %}
       {% if r %}<div class="small text-muted">最終更新 {{ fmt_date(r.rated_at) }}{% if auto_marks.get(s.id) %}（タスク「{{ auto_marks[s.id].task_title or '' }}」の完了からの自動更新）{% elif r.rater %}（{{ r.rater.display_name }}）{% endif %}</div>{% endif %}
     </li>
     {% else %}
@@ -3000,7 +3027,7 @@
 <div class="card shadow-sm mb-3">
   <div class="card-header bg-white fw-bold d-flex justify-content-between align-items-center">
     <span><i class="bi bi-clock-history"></i> 最近の到達度の変更</span>
-    <a href="{{ url_for('skills.history', member=member.id) }}" class="small fw-normal">すべての変更</a>
+    {% if not self_view %}<a href="{{ url_for('skills.history', member=member.id) }}" class="small fw-normal">すべての変更</a>{% endif %}
   </div>
   <ul class="list-group list-group-flush small">
     {% for c in changes %}
@@ -3009,7 +3036,7 @@
       「{{ c.skill.name if c.skill else '' }}」 <span class="fw-bold">{% if c.is_undone %}<s>Lv{{ c.old_level }}→Lv{{ c.new_level }}</s>{% else %}Lv{{ c.old_level }}→Lv{{ c.new_level }}{% endif %}</span>
       <span class="badge bg-{{ c.source_color }}{% if c.source_color == 'light' %} text-dark border{% endif %}">{{ c.source_label }}</span>
       {% if c.task_title %}<span class="text-muted">タスク「{{ c.task_title }}」</span>{% endif %}
-      {% if c.reason %}<div class="text-muted">{{ c.reason }}</div>{% endif %}
+      {% if c.reason and not (self_view and c.source == 'manual') %}<div class="text-muted">{{ c.reason }}</div>{% endif %}
       {% if c.evidence %}<div class="text-muted">根拠: 「{{ c.evidence }}」</div>{% endif %}
       {% if c.id in undoable %}
       <form method="post" action="{{ url_for('skills.undo_change', change_id=c.id) }}" class="mt-1" onsubmit="return confirm('この自動更新を取り消して、Lv{{ c.old_level }} に戻しますか？');">
@@ -5536,7 +5563,7 @@
   <div class="card-body">
     <div class="table-responsive">
       <table class="table table-sm align-middle mb-0 sortable">
-        <thead class="table-light"><tr><th>名前</th><th>URL</th><th>状態</th><th data-nosort>使う機能</th><th class="text-end" data-type="num">メンバー</th><th class="ps-3">最終更新</th><th data-nosort>操作</th></tr></thead>
+        <thead class="table-light"><tr><th>名前</th><th>URL</th><th>状態</th><th data-nosort>使う機能</th><th data-nosort>メンバーのメニュー</th><th class="text-end" data-type="num">メンバー</th><th class="ps-3">最終更新</th><th data-nosort>操作</th></tr></thead>
         <tbody>
           {% for e in ev.envs %}
           <tr>
@@ -5554,6 +5581,10 @@
               {%- if e.all_features %}<span class="badge bg-light text-dark border">すべての機能</span>
               {%- else %}{% for name in e.feature_names %}<span class="badge bg-light text-dark border me-1">{{ name }}</span>{% endfor %}{% endif %}
               <div><a href="{{ url_for('admin.env_features', key=e.key) }}" class="small"><i class="bi bi-ui-checks"></i> 変更</a></div>
+            </td>
+            <td class="small" style="min-width: 9rem;">
+              {%- for name in e.member_nav_names %}<span class="badge bg-light text-dark border me-1">{{ name }}</span>{% else %}<span class="text-muted">なし</span>{% endfor %}
+              <div><a href="{{ url_for('admin.env_member_nav', key=e.key) }}" class="small"><i class="bi bi-menu-button-wide"></i> 変更</a></div>
             </td>
             <td class="text-end" data-sort="{{ e.members if e.members is not none else '' }}">{% if e.members is none %}―{% else %}{{ e.members }}人{% endif %}</td>
             <td class="small text-nowrap ps-3" data-sort="{{ e.last_updated.strftime('%Y-%m-%d %H:%M') if e.last_updated else '' }}">
@@ -5706,6 +5737,44 @@
 {% endblock %}
 {% block scripts %}
 <script src="{{ url_for('static', filename='js/env-features.js') }}"></script>
+{% endblock %}
+{#=== admin/env_member_nav.html ===#}
+{# システム管理の「環境」のメンバーのメニューの変更(admin だけ。app.py の 2-9)。ev は envs_tab_context の値、e はその環境の行、
+   rows は member_nav_rows の値 #}
+{% extends "admin/_layout.html" %}
+{% block title %}メンバーのメニュー &middot; システム管理 &middot; {{ app_name }}{% endblock %}
+
+{% block content %}
+<nav aria-label="breadcrumb">
+  <ol class="breadcrumb">
+    <li class="breadcrumb-item">システム管理</li>
+    <li class="breadcrumb-item"><a href="{{ url_for('admin.envs') }}">環境</a></li>
+    <li class="breadcrumb-item active">メンバーのメニュー</li>
+  </ol>
+</nav>
+<h1 class="h3 mb-1"><i class="bi bi-menu-button-wide"></i> メンバーのメニュー（{{ e.name }}）</h1>
+<p class="small text-muted mb-1">メンバー（マネージャーでない人）の画面の上部のメニューに出す項目を選びます。マネージャーのメニューは変わりません。</p>
+<p class="small text-muted">メニューに出さないだけで、画面は使えます（ダッシュボードのリンクなどから開けます。機能ごと使わないときは「使う機能」）。「スキル」は、出さないときは画面も開けません。</p>
+<form method="post" action="{{ url_for('admin.env_member_nav', key=e.key) }}" class="card card-body shadow-sm mb-3">
+  <input type="hidden" name="version" value="{{ ev.version }}">
+  <input type="hidden" name="{{ ev.member_nav_mark }}" value="1">
+  <dl class="row small mb-2">
+    <dt class="col-sm-2">URL</dt><dd class="col-sm-10"><code>{{ e.url }}</code></dd>
+    <dt class="col-sm-2">状態</dt><dd class="col-sm-10">{% if e.active %}<span class="badge bg-success">使用中</span>{% else %}<span class="badge bg-secondary">停止中</span>{% endif %}</dd>
+  </dl>
+  {% for f in rows %}
+  <div class="form-check">
+    <input class="form-check-input" type="checkbox" name="{{ ev.member_nav_field }}" value="{{ f.key }}" id="member-nav-{{ f.key }}" {% if f.on %}checked{% endif %}>
+    <label class="form-check-label" for="member-nav-{{ f.key }}"><span class="fw-medium">{{ f.label }}</span>
+      <span class="small text-muted">（{{ f.help }}）</span>
+      {% if not f.feature_on %}<span class="small text-danger d-block">この環境では「{{ f.feature_label }}」を使わない設定のため、チェックしてもメニューに出しません（使う機能で変えられます）。</span>{% endif %}</label>
+  </div>
+  {% endfor %}
+  <div class="d-flex gap-2 mt-3">
+    <button class="btn btn-primary" {% if ev.error %}disabled{% endif %}><i class="bi bi-check-lg"></i> 保存</button>
+    <a class="btn btn-outline-secondary" href="{{ url_for('admin.envs') }}">やめる</a>
+  </div>
+</form>
 {% endblock %}
 {#=== admin/settings.html ===#}
 {# システム管理の「基本設定」(すべての環境で共通の設定。admin だけ)。cfg は app.py の config_form_context の値 #}
