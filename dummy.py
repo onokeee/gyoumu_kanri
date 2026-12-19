@@ -139,6 +139,18 @@ OPERATIONS = [
 
 # ---- タスク(日付は今日から何営業日後。負は前。"manager" は架空のマネージャー) -------------------------
 #   steps: (手順, 実行予定日, 完了か)   comments: (日, ログインID, 本文)   done: 完了にした日   hold: 保留にした日
+# 週報用の項目 {タスクのタイトル: (週報に書く案件名〔別名。空ならタイトル〕, チーム週報の対象か)}。
+# ここに無いタスクは、案件名なし・チーム週報の対象(チーム全体の週報には、対象のタスクだけが書かれる)
+TASK_REPORTS = {
+    "毎週の報告書を作りやすくする": ("報告書の作成の効率化", True),
+    "申請書のひな形を作る": ("申請書の様式の統一", True),
+    "入力ミスのチェック表を作る": ("入力ミスの防止", True),
+    "共有フォルダの整理": ("", False),
+    "Excel の勉強会の準備": ("", False),
+    "備品の在庫表の見直し": ("", False),
+    "名刺と封筒の在庫を確かめる": ("", False),
+}
+
 TASKS = [
     # ---- 完了(6) ----
     dict(title="毎月の経費の集計表を作り直す", status="完了", priority="高", scale="2w", start=-58, due=-40, done=-41,
@@ -600,6 +612,8 @@ def _fill(appmod, today, managers, manager_names):
         task.assignees = [users[login_id] for login_id in spec["assignees"]]
         for skill_name, level in spec["skills"]:
             task.skill_reqs.append(appmod.TaskSkill(skill=skills[skill_name], level=level))
+        report_name, in_team = TASK_REPORTS.get(spec["title"], ("", True))
+        task.report = appmod.TaskReport(report_name=report_name, in_team_report=in_team)
         # 状態の変更の記録(作った日に未着手、開始日に進行中、保留・完了の日にその状態)
         changes = [(appmod.STATUS_TODO, created)]
         if spec["status"] != appmod.STATUS_TODO:

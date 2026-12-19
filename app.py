@@ -66,6 +66,7 @@ Python のコードはすべてこの app.py にまとめている。ほかの�
       6-6. 週報: Word(.docx)の作成
       6-7. 週報: 作成・送信のとりまとめ
       6-8. 週報: 画面
+      6-9. 週報: 過去の週報(Word)の書き方を真似る
   7. 期限超過通知(毎朝のメール)
       7-1. 期限超過通知: 実行時刻の判定・次回の送信日時
       7-2. 期限超過通知: 設定の保存・読み込み
@@ -163,6 +164,7 @@ import types
 import unicodedata
 import urllib.error
 import urllib.request
+import zipfile
 from collections import namedtuple
 from contextlib import closing
 from dataclasses import dataclass, field as dc_field
@@ -2557,6 +2559,28 @@ class Task(db.Model):
         cascade="all, delete-orphan",
         order_by="[TaskStep.position, TaskStep.id]",
     )
+    # 週報用の項目(TaskReport。6 章の週報)。1件だけ。タスクを削除すると一緒に消す
+    report = db.relationship(
+        "TaskReport",
+        back_populates="task",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
+
+    @property
+    def report_name(self):
+        """週報に書く案件名(別名)。未設定は空文字。"""
+        return (self.report.report_name or "") if self.report is not None else ""
+
+    @property
+    def in_team_report(self):
+        """チーム週報の対象か(週報用の項目の行が無い〔この項目ができる前に登録した〕タスクは対象)。"""
+        return True if self.report is None else bool(self.report.in_team_report)
+
+    @property
+    def report_title(self):
+        """週報での案件名(別名があれば別名、無ければタイトル)。"""
+        return self.report_name or self.title
 
     @property
     def sorted_skill_reqs(self):
@@ -2765,6 +2789,27 @@ class TaskStep(db.Model):
 
     def __repr__(self):
         return f"<TaskStep {self.id} task={self.task_id} #{self.position}>"
+
+class TaskReport(db.Model):
+    """タスクの週報用の項目(週報に書く案件名〔別名〕と、チーム週報の対象かどうか。6 章の週報)。
+
+    新しいテーブル(既存のテーブルは変更しない)。タスクを削除すると一緒に消える(Task.report)。
+    行の無いタスク(この項目ができる前に登録したタスク)は、案件名なし・チーム週報の対象として扱う(以前の版と同じく
+    チーム全体の週報に載る。Task.in_team_report)。登録・編集の画面で保存すると行ができる。変えられるのはマネージャーだけ。
+    """
+    __tablename__ = "task_reports"
+
+    task_id = db.Column(db.Integer, db.ForeignKey("tasks.id"), primary_key=True)
+    report_name = db.Column(db.String(200))                                # 週報に書く案件名(空ならタスクのタイトル)
+    in_team_report = db.Column(db.Boolean, nullable=False, default=False)  # チーム週報の対象
+    updated_at = db.Column(db.DateTime, default=datetime.now, onupdate=datetime.now)
+
+    task = db.relationship("Task", back_populates="report")
+
+    def __repr__(self):
+        return f"<TaskReport task={self.task_id} team={self.in_team_report}>"
+
+TASK_REPORT_NAME_MAX = 200   # 週報に書く案件名の文字数の上限(task_reports.report_name の長さ)
 
 # ==== 3-3. 年休 ===================================================================================
 # チーム内での情報共有・見える化が目的。承認フローは持たない(登録=即共有)。
@@ -5364,6 +5409,7 @@ def _render_task_form(task, users, form, selected, version=None, skills=None):
         # 登録の画面の計画の行(19-2 の計画の画面と同じ欄の名前)と、実行予定日の欄の min/max・手順の文字数の上限
         plan_rows=plan_rows, plan_date_min=date(TASK_YEAR_MIN, 1, 1).isoformat(),
         plan_date_max=date(TASK_YEAR_MAX, 12, 31).isoformat(), step_title_max=TASK_STEP_TITLE_MAX,
+        report_name_max=TASK_REPORT_NAME_MAX,
         **ai_context(),
     )
 
@@ -5391,6 +5437,7 @@ TASK_VERSION_FIELDS = (
     ("outcome_quant_actual", "成果（定量）の実績"), ("outcome_quant_actual_unit", "成果（定量）の実績の単位"),
     ("outcome_quant_note", "成果（定量）の補足"), ("outcome_qual_estimate", "成果（定性）の見込み"),
     ("outcome_qual_actual", "成果（定性）の実績"), ("skills", "必要スキル"),
+    ("report_name", "週報に書く案件名"), ("in_team_report", "チーム週報の対象"),
 )
 
 def _task_values(task):
@@ -5406,6 +5453,8 @@ def _task_form_value(_key, value):
     """項目の値を、編集画面の入力欄に入れる形にする(_task_values の値 → 文字列)。"""
     if value is None:
         return ""
+    if isinstance(value, bool):
+        return "1" if value else ""   # チェックボックス(チーム週報の対象)
     if isinstance(value, date):
         return value.strftime("%Y-%m-%d")
     if isinstance(value, float):
@@ -5422,6 +5471,40 @@ def _task_conflict_form(task, changed):
     form = conflict_form(current, [key for key in changed if key not in ("assignees", "skills")], _task_form_value)
     return (form, (current["assignees"] if "assignees" in changed else None),
             (task_skill_levels(task) if "skills" in changed else None))
+
+# ---- 週報用の項目(TaskReport。3-2・6 章) ----
+_REPORT_NAME_TOO_LONG = "週報に書く案件名は{}文字以内で入力してください。".format(TASK_REPORT_NAME_MAX)
+
+def read_task_report(form, task=None):
+    """登録・編集の画面の週報用の項目を読む。戻り値: (週報に書く案件名, チーム週報の対象か, 誤りの案内 または None)。
+
+    変えられるのはマネージャーだけ・週報を使う環境(2-8)だけ・欄のある画面(hidden の report_fields)からの送信だけ。
+    それ以外は今の値のまま(登録は 案件名なし・対象外)。案件名は1行(改行・連続する空白は空白1つに)。
+    """
+    name = task.report_name if task is not None else ""
+    in_team = task.in_team_report if task is not None else False
+    if not (current_user.is_manager and feature_enabled(FEAT_WEEKLY) and form.get("report_fields") == "1"):
+        return name, in_team, None
+    name = " ".join((form.get("report_name") or "").split())
+    in_team = form.get("in_team_report") == "1"
+    if len(name) > TASK_REPORT_NAME_MAX:
+        return name, in_team, _REPORT_NAME_TOO_LONG
+    return name, in_team, None
+
+def apply_task_report(task, name, in_team):
+    """週報用の項目を保存する(行が無ければ作る)。画面に出る値が変わったら True。
+
+    登録したばかりのタスク(flush 済み)は、同じ番号の古い行(以前の版で削除されたタスクの残り)があれば先に消す。
+    """
+    changed = (task.report_name, task.in_team_report) != (name, in_team)
+    row = task.report
+    if row is None:
+        TaskReport.query.filter_by(task_id=task.id).delete(synchronize_session=False)
+        task.report = TaskReport(report_name=name, in_team_report=in_team)
+    elif changed:
+        row.report_name = name
+        row.in_team_report = in_team
+    return changed
 
 _STALE_TASK = ("画面を開いた後に、このタスクは削除されています（同じ番号が新しい別のタスクに使われています）。"
                "操作は行っていません。一覧から開き直してください。")
@@ -5617,6 +5700,7 @@ TASK_COLUMNS = (
     ("skills", "必要スキル", None),
     ("outcome_estimate", "成果（見込み）", None),
     ("outcome_actual", "成果（実績）", None),
+    ("report", "週報", "num"),       # チーム週報の対象かどうかと、週報に書く案件名(TaskReport。6 章)
     ("creator", "登録者", None),
     ("last_comment", "最新の進捗記載", None),
     ("comment_count", "進捗記載の数", "num"),
@@ -5628,10 +5712,14 @@ TASK_COLUMNS_DEFAULT = ("assignees", "priority", "status", "due_date")
 TASK_COLUMNS_PREF = "task_columns"
 
 def task_column_defs():
-    """タスク一覧の「表示する項目」の選択肢(スキル管理を使わない環境〔2-8〕は「必要スキル」を出さない)。"""
-    if feature_enabled(FEAT_SKILLS):
-        return TASK_COLUMNS
-    return tuple(c for c in TASK_COLUMNS if c[0] != "skills")
+    """タスク一覧の「表示する項目」の選択肢(スキル管理を使わない環境〔2-8〕は「必要スキル」、週報を使わない環境は
+    「週報」を出さない)。"""
+    hidden = set()
+    if not feature_enabled(FEAT_SKILLS):
+        hidden.add("skills")
+    if not feature_enabled(FEAT_WEEKLY):
+        hidden.add("report")
+    return tuple(c for c in TASK_COLUMNS if c[0] not in hidden) if hidden else TASK_COLUMNS
 
 def task_column_keys():
     return tuple(c[0] for c in task_column_defs())
@@ -5745,6 +5833,8 @@ def list_tasks():
         options.append(selectinload(Task.assignees).selectinload(User.shift_link).selectinload(UserShift.shift))
     if "plan" in columns:
         options.append(selectinload(Task.steps))
+    if "report" in columns:
+        options.append(selectinload(Task.report))
     tasks = query.options(*options).order_by(
         (Task.status == STATUS_DONE).asc(),
         Task.due_date.is_(None).asc(),
@@ -5864,6 +5954,10 @@ def new_task():
             for message in plan["errors"]:
                 flash(message, "danger")
             return _render_task_form(None, users, request.form, sel)
+        # 週報用の項目(週報に書く案件名・チーム週報の対象。週報を使わない環境〔2-8〕は行を作らない)
+        report_name, in_team, err = read_task_report(request.form)
+        if err:
+            return form_error(err)
 
         task = Task(
             title=title,
@@ -5882,6 +5976,8 @@ def new_task():
         db.session.add(task)
         _log_status(task, task.status)  # 初期ステータスを履歴に記録
         db.session.flush()
+        if feature_enabled(FEAT_WEEKLY):
+            apply_task_report(task, report_name, in_team)
         commit_submitted("task", url_for("tasks.detail", task_id=task.id))
         flash("タスクを登録しました。", "success")
         capacity = (task_capacity_alert(task.scale, task.start_date, task.due_date, assignees)
@@ -5992,12 +6088,17 @@ def edit_task(task_id):
                     return _render_task_form(task, users, form, sel if selected is None else selected,
                                              version=TASK_VERSION.version(current), skills=skills)
                 return form_error(err)
+        # 週報用の項目もマネージャーだけが変えられる(メンバー・週報を使わない環境〔2-8〕・欄の無い以前の画面は今の値のまま)
+        report_name, in_team, err = read_task_report(request.form, task)
+        if err:
+            return form_error(err)
         description = request.form.get("description", "").strip()
 
         current = _task_values(task)
         new = dict(data, title=title, description=description, status=status, priority=priority,
                    start_date=start_date, due_date=due_date, scale=scale,
-                   assignees=sorted(u.id for u in assignees), skills=task_skill_values(chosen_skills))
+                   assignees=sorted(u.id for u in assignees), skills=task_skill_values(chosen_skills),
+                   report_name=report_name, in_team_report=in_team)
         changed, conflicts = TASK_VERSION.conflicts(current, new)
         if conflicts:
             flash(TASK_VERSION.conflict_message(conflicts), "warning")
@@ -6018,9 +6119,13 @@ def edit_task(task_id):
             task.scale = scale
             task.assignees = assignees
             skills_changed = apply_task_skills(task, chosen_skills)
-            if new["assignees"] != current["assignees"] or skills_changed:
-                # 担当者(多対多の表)・必要スキル(別の表)だけの変更では tasks の行が更新されず、最終更新(updated_at)が
-                # 変わらないため、ここで更新する
+            report_changed = False
+            if feature_enabled(FEAT_WEEKLY) and request.form.get("report_fields") == "1":
+                # 行の無いタスク(以前に登録したタスク)も、欄のある画面で保存したら行を作る(画面の値は変わらない)
+                report_changed = apply_task_report(task, report_name, in_team)
+            if new["assignees"] != current["assignees"] or skills_changed or report_changed:
+                # 担当者(多対多の表)・必要スキル・週報用の項目(別の表)だけの変更では tasks の行が更新されず、
+                # 最終更新(updated_at)が変わらないため、ここで更新する
                 task.updated_at = datetime.now()
         _apply_outcomes(task, data)
         completed = current["status"] != STATUS_DONE and task.status == STATUS_DONE
@@ -8547,12 +8652,13 @@ def _tasks_sheets():
     # 担当者・登録者・計画の手順はまとめて読む(行ごとに読みに行かない)
     tasks = Task.query.options(selectinload(Task.assignees), selectinload(Task.creator),
                                selectinload(Task.skill_reqs).selectinload(TaskSkill.skill),
-                               selectinload(Task.steps).selectinload(TaskStep.done_by)).order_by(Task.id).all()
+                               selectinload(Task.steps).selectinload(TaskStep.done_by),
+                               selectinload(Task.report)).order_by(Task.id).all()
     t_headers = [
         "ID", "タイトル", "ステータス", "優先度", "開始日", "期限", "規模",
         "担当者", "登録者", "成果定量-見込み", "単位", "成果定量-実績", "単位",
         "成果-補足", "成果定性-見込み", "成果定性-実績", "内容・詳細",
-        "登録日時", "更新日時", "必要スキル",
+        "登録日時", "更新日時", "必要スキル", "週報に書く案件名", "チーム週報の対象",
     ]
     t_rows = [[
         t.id, t.title, t.status, t.priority, t.start_date, t.due_date,
@@ -8561,7 +8667,7 @@ def _tasks_sheets():
         t.outcome_quant_estimate, t.outcome_quant_estimate_unit,
         t.outcome_quant_actual, t.outcome_quant_actual_unit,
         t.outcome_quant_note, t.outcome_qual_estimate, t.outcome_qual_actual,
-        t.description, t.created_at, t.updated_at, t.skill_req_labels,
+        t.description, t.created_at, t.updated_at, t.skill_req_labels, t.report_name, t.in_team_report,
     ] for t in tasks]
 
     changes = TaskStatusChange.query.order_by(TaskStatusChange.task_id, TaskStatusChange.changed_at).all()
@@ -8863,6 +8969,8 @@ def build_weekly_subject(pattern, start, end, send_date):
 #                      削除されたユーザーのIDが新しいユーザーに再利用されても、
 #                      IDとログインIDの両方が一致する人だけを対象者とする(取り違え防止)
 #   team_sample / person_sample / guidelines : 文章の見本と書く際の注意点
+#                      (過去の週報〔Word〕の見本を使うとき〔6-9〕は、team_sample / person_sample は使わない)
+#   member_table     : チーム全体の文章の後に「メンバー別の集計」の表を付ける/付けない
 #   filename_pattern / subject_pattern / mail_body : ファイル名・件名・メール本文
 #   last_result      : 前回の結果(日時・きっかけ・成否・メッセージ)。毎回上書き
 
@@ -8915,6 +9023,7 @@ WEEKLY_DEFAULTS = {
     "team_sample": DEFAULT_TEAM_SAMPLE,
     "person_sample": DEFAULT_PERSON_SAMPLE,
     "guidelines": DEFAULT_GUIDELINES,
+    "member_table": True,
     "filename_pattern": DEFAULT_FILENAME_PATTERN,
     "subject_pattern": DEFAULT_SUBJECT_PATTERN,
     "mail_body": DEFAULT_MAIL_BODY,
@@ -8924,6 +9033,7 @@ WEEKLY_DEFAULTS = {
 _TEXT_KEYS = ("team_sample", "person_sample", "guidelines", "filename_pattern", "subject_pattern", "mail_body")
 WEEKLY_FIELDS = (
     ("enabled", _as_bool), ("weekday", _int_between(0, 6)), ("time", hhmm_text), ("period_rule", _one_of(PERIOD_RULES)),
+    ("member_table", _as_bool),
 ) + tuple((key, _text_up_to(WEEKLY_TEXT_MAX)) for key in _TEXT_KEYS)
 
 def _finish_weekly_settings(result, data):
@@ -8962,6 +9072,9 @@ def parse_weekly_form(form):
     """フォームの入力を検証する。戻り値: (values, errors)。errors が空なら保存してよい。"""
     errors = []
     values = {"enabled": form.get("enabled") == "1"}
+    if form.get("member_table_shown") == "1":
+        # 欄のある画面からの送信だけ(欄の無い以前の画面からの保存で、表を外さない)
+        values["member_table"] = form.get("member_table") == "1"
 
     form_int_range(form, "weekday", 0, 6, values, errors, "送信する曜日を選択してください。")
     form_hhmm(form, "time", values, errors, "送信する時刻を「時:分」（例: 08:00）で入力してください。")
@@ -9034,6 +9147,7 @@ def weekly_form_context(settings):
         "placeholders": PLACEHOLDER_HELP,
         "sample_placeholders": SAMPLE_PLACEHOLDER_HELP,
         "preview": preview_names(settings, date.today()),
+        "samples": weekly_style_status(),   # 過去の週報(Word)の見本の状況(6-9)
     }
 
 # ==== 6-4. 週報: 材料の収集と集計 =================================================================
@@ -9046,12 +9160,19 @@ def weekly_form_context(settings):
 # - ステータス(進行中・保留・未完了など)は作成時点の値を使う
 # - 数値の集計はすべてここ(コード)で行う。AIには計算させない
 # - チーム全体の件数・成果は、複数担当のタスクも1件として数える(重複なし)
+# - 案件名は、タスクの「週報に書く案件名」(別名。TaskReport)があればそれ、無ければタイトル(個人・チーム全体とも)
+# - チーム全体(件数・成果・案件ごとの状況・メンバー別の集計の件数)は「チーム週報の対象」のタスクだけ
+#   (Task.in_team_report。この項目ができる前に登録したタスクは対象)。個人は、担当のすべてのタスク
+# - 計画(19 章)の手順も材料にする: 期間内に完了した手順と、これからの手順(未完了で、実行予定日が期間の終わりの
+#   DUE_SOON_DAYS 日後まで。予定日を過ぎたものも)
 
 # 「期限が近い」とみなす日数(期間の終了日の DUE_SOON_DAYS 日後までが期限の未完了のタスク。
 # 期限超過ではないもの〔期限が期間の終了日の翌日以降。期間が今日を含むときは今日以降〕。_task_facts)
 DUE_SOON_DAYS = 7
 # 進捗記載1件を材料に載せる最大文字数(長文でAIへの送信量が膨らまないように)
 COMMENT_MAX = 400
+# タスク1件の「これからの手順」として材料に載せる数(実行予定日の早い順)
+WEEKLY_NEXT_STEPS_MAX = 5
 
 def _join_lines(text, limit=None):
     """複数行のテキストを「 / 」区切りの1行にまとめる(長すぎる場合は切り詰める)。"""
@@ -9104,9 +9225,23 @@ def _task_facts(task, start, end, today=None):
     completed_on = _completed_on(task)
     is_open = task.status != STATUS_DONE
     due = task.due_date
+    # 計画の手順(19 章): 期間内に完了した手順と、これからの手順(未完了のタスクの、未完了で予定日のある手順)
+    steps_done = [{"at": s.done_at, "title": s.title} for s in task.steps if in_period(s.done_at)]
+    steps_next = []
+    if is_open:
+        horizon = end + timedelta(days=DUE_SOON_DAYS)
+        pending = sorted((s for s in task.steps if s.done_at is None and s.planned_date is not None
+                          and s.planned_date <= horizon), key=lambda s: (s.planned_date, s.position))
+        steps_next = [{"date": s.planned_date, "label": _date_label(s.planned_date, end), "title": s.title,
+                       "late": s.planned_date < overdue_before} for s in pending[:WEEKLY_NEXT_STEPS_MAX]]
     return {
         "id": task.id,
-        "title": task.title,
+        # 週報での案件名(週報に書く案件名〔別名〕があれば別名、無ければタイトル。TaskReport)
+        "title": task.report_title,
+        "task_title": task.title,
+        "in_team": task.in_team_report,   # チーム週報の対象か(チーム全体の材料に入れるか)
+        "steps_done": steps_done,
+        "steps_next": steps_next,
         "status": task.status,
         "priority": task.priority,
         "start_date": task.start_date,
@@ -9140,12 +9275,14 @@ def _task_facts(task, start, end, today=None):
         "outcome_unit": task.outcome_quant_actual_unit,
     }
 
+def _has_movement(fact):
+    """期間内に動きがあったか(進捗記載・状態の変更・完了・新規登録・計画の手順の完了)。"""
+    return bool(fact["comments"] or fact["changes"] or fact["completed_in"] or fact["created_in"]
+                or fact["steps_done"])
+
 def _is_relevant(fact):
     """週報に関係するタスクか(未完了、または期間内に動きがあった)。"""
-    return bool(
-        fact["is_open"] or fact["comments"] or fact["changes"]
-        or fact["completed_in"] or fact["created_in"]
-    )
+    return bool(fact["is_open"] or _has_movement(fact))
 
 def _person_material(user, facts, workload_row):
     """1人分の材料。facts は対象者全員の関係タスク(重複なし)。"""
@@ -9162,6 +9299,9 @@ def _person_material(user, facts, workload_row):
     open_tasks = [f for f in mine if f["is_open"]]
     completed = [f for f in mine if f["completed_in"]]
     created = [f for f in mine if f["created_in"]]
+    steps_done = sorted((dict(s, task=f["title"]) for f in mine for s in f["steps_done"]), key=lambda s: s["at"])
+    steps_next = sorted((dict(s, task=f["title"]) for f in open_tasks for s in f["steps_next"]),
+                        key=lambda s: s["date"])
 
     return {
         "user_id": user.id,
@@ -9169,6 +9309,8 @@ def _person_material(user, facts, workload_row):
         "open_tasks": open_tasks,
         "comments": comments,
         "changes": changes,
+        "steps_done": steps_done,
+        "steps_next": steps_next,
         "completed": completed,
         "created": created,
         "silent": [f for f in open_tasks if not f["comments"]],
@@ -9179,13 +9321,18 @@ def _person_material(user, facts, workload_row):
         "capacity_h": workload_row["capacity_h"] if workload_row else float(_LOAD_FULL),   # 月の出勤時間(5-7)
         "spare": workload_row["spare"] if workload_row else 0.0,
         # 動きの有無(無ければ AI を使わず「今週の記載なし」にする)
-        "has_activity": bool(comments or changes or completed or created),
+        "has_activity": bool(comments or changes or completed or created or steps_done),
     }
 
 def _team_metrics(facts, persons):
-    """チーム全体の集計(重複なし)とヒト別の行。"""
+    """チーム全体の集計(重複なし)とヒト別の行。facts は「チーム週報の対象」のタスクだけ(件数・成果はその中で数える)。
+
+    ヒト別の行の件数(完了・進行中・期限超過・進捗記載数)も対象のタスクの中で数える。月間負荷・余力は、その人の
+    すべての担当(対象でないタスク・定型業務も含む。5-7)。
+    """
     completed = sorted((f for f in facts if f["completed_in"]), key=_sort_key)
     overdue = sorted((f for f in facts if f["overdue"]), key=_sort_key)
+    ordered = sorted(facts, key=_sort_key)
 
     money = hour = 0.0
     for f in completed:
@@ -9195,19 +9342,22 @@ def _team_metrics(facts, persons):
         elif kind == _OUTCOME_HOUR:
             hour += value
 
-    rows = [
-        {
+    rows = []
+    for p in persons:
+        own = [f for f in facts if p["user_id"] in f["assignee_ids"]]
+        rows.append({
             "name": p["name"],
-            "completed": len(p["completed"]),
-            "doing": p["doing_count"],
-            "overdue": len(p["overdue"]),
-            "comments": len(p["comments"]),
+            "completed": sum(1 for f in own if f["completed_in"]),
+            "doing": sum(1 for f in own if f["is_open"] and f["status"] == STATUS_DOING),
+            "overdue": sum(1 for f in own if f["overdue"]),
+            "comments": sum(len(f["comments"]) for f in own),
             "total_h": p["total_h"],
             "spare": p["spare"],
-        }
-        for p in persons
-    ]
+        })
     return {
+        "tasks": ordered,                                              # チーム週報の対象のタスク(期限の近い順)
+        "active_tasks": [f for f in ordered if _has_movement(f)],      # 期間内に動きのあったもの
+        "quiet_tasks": [f for f in ordered if not _has_movement(f)],   # 動きの無かった未完了のもの
         "person_count": len(persons),
         "completed": len(completed),
         "started": sum(1 for f in facts if f["started_in"]),
@@ -9252,6 +9402,8 @@ def collect_weekly_material(start, end, users, today=None):
                 selectinload(Task.assignees),
                 selectinload(Task.comments),
                 selectinload(Task.status_changes),
+                selectinload(Task.steps),
+                selectinload(Task.report),
             )
             .all()
         )
@@ -9273,14 +9425,18 @@ def collect_weekly_material(start, end, users, today=None):
         "start": start,
         "end": end,
         "persons": persons,
-        "team": _team_metrics(facts, persons),
+        # チーム全体は「チーム週報の対象」のタスクだけ(個人は、担当のすべてのタスク)
+        "team": _team_metrics([f for f in facts if f["in_team"]], persons),
     }
 
 # ==== 6-5. 週報: 文章づくり(AI整形とルールベース) =================================================
 # 流れ:
 #   1. 動きのあった対象者ごとに AI を1回呼ぶ(個人の見本＋注意点＋その人の材料)
 #      動きの無い対象者は AI を使わず「今週の記載なし」と未完了の担当タスクを載せる
-#   2. チーム全体で AI を1回呼ぶ(チーム全体の見本＋注意点＋コードで集計した数値＋各人の文章)
+#   2. チーム全体で AI を1回呼ぶ(チーム全体の見本＋注意点＋コードで集計した数値＋「チーム週報の対象」のタスクの
+#      案件ごとの状況)。対象のタスクが1件も無ければ AI を呼ばず、その旨を書く
+# 過去の週報(Word)の見本があるとき(6-9 の WeeklyStyle)は、テキストの見本の代わりにその見本を渡し、同じ書式の記号を
+# 付けて書かせる(個人・チーム全体とも同じ見本)。
 # AI が未設定、または呼び出しに失敗した部分は、同じ「■見出し／・箇条書き」の形で
 # ルールベースの文章を作り、文書側で「AI未整形」と注記する。
 # AI は部分ごと(各人・チーム全体)に毎回呼び出し、失敗した部分だけを代替の文章にする
@@ -9346,11 +9502,20 @@ def _fill(text, period, name, created_on):
         "{作成日}", created_on.strftime("%Y/%m/%d"))
 
 # ---- AIに渡す材料(テキスト) ----
-def person_material_text(p, period):
+def _created_line(created_on):
+    return ["作成日: {}".format(created_on.strftime("%Y/%m/%d"))] if created_on is not None else []
+
+def _step_next_line(s, with_task=True):
+    """これからの計画の手順の1行(実行予定日・タスク・手順。予定日を過ぎていればその旨)。"""
+    return "{} {}{}{}".format(s["label"], "{}: ".format(s["task"]) if with_task else "", s["title"],
+                              "（予定日超過）" if s["late"] else "")
+
+def person_material_text(p, period, created_on=None):
     """1人分の材料をテキストにする。"""
     lines = [
         "氏名: {}".format(p["name"]),
         "期間: {}".format(period),
+    ] + _created_line(created_on) + [
         "月間負荷: {:.1f}h ／ 月の出勤時間: {:.1f}h ／ 余力: {:.1f}h".format(p["total_h"], p.get("capacity_h", _LOAD_FULL), p["spare"]),
         "",
     ]
@@ -9364,6 +9529,12 @@ def person_material_text(p, period):
     ])
     _section(lines, "期間内のステータス変更", [
         "{} {} → {}".format(_mmdd(c["at"]), c["task"], c["status"]) for c in p["changes"]
+    ])
+    _section(lines, "期間内に完了した計画の手順（日付・タスク・手順）", [
+        "{} {}: {}".format(_mmdd(s["at"]), s["task"], s["title"]) for s in p["steps_done"]
+    ])
+    _section(lines, "これからの計画の手順（実行予定日・タスク・手順。今後7日以内と、予定日を過ぎた未完了）", [
+        _step_next_line(s) for s in p["steps_next"]
     ])
     _section(lines, "期間内に新しく登録されたタスク", [
         "{}（登録時の状態: {}）".format(f["title"], f["initial_status"]) for f in p["created"]
@@ -9380,16 +9551,68 @@ def person_material_text(p, period):
     _section(lines, "期間内に進捗記載の無い未完了タスク", [f["title"] for f in p["silent"]])
     return "\n".join(lines).strip()
 
-def team_material_text(material, person_texts, period):
-    """チーム全体の材料(コードで集計した数値＋各人の文章)をテキストにする。"""
+def _case_head(f, name):
+    """チーム週報の案件(タスク)1件の見出しの行(名前・担当・状態・優先度・期限)。"""
+    info = ["担当 {}".format(f["assignees"] or "未割当"), "状態 {}".format(f["status"]),
+            "優先度 {}".format(f["priority"] or "―"), "期限 {}".format(f["due_label"])]
+    if f["overdue"]:
+        info.append("期限超過")
+    elif f["due_soon"]:
+        info.append("期限が近い")
+    return "{}（{}）".format(name, "／".join(info))
+
+def _case_details(f):
+    """チーム週報の案件(タスク)1件の、期間内の動きとこれからの手順の行。"""
+    lines = []
+    if f["completed_in"]:
+        lines.append("期間内に完了（完了日 {}）{}".format(_mmdd(f["completed_on"]), _outcome_suffix(f, " 成果: ")))
+    if f["created_in"]:
+        lines.append("期間内に新しく登録（登録時の状態: {}）".format(f["initial_status"]))
+    if f["changes"]:
+        lines.append("ステータス変更: " + "、".join("{} → {}".format(_mmdd(c["at"]), c["status"]) for c in f["changes"]))
+    lines.extend("進捗記載 {}（記載: {}）: {}".format(_mmdd(c["at"]), c["author"], c["text"]) for c in f["comments"])
+    lines.extend("完了した手順 {}: {}".format(_mmdd(s["at"]), s["title"]) for s in f["steps_done"])
+    lines.extend("これからの手順（予定 {}）: {}{}".format(s["label"], s["title"], "（予定日超過）" if s["late"] else "")
+                 for s in f["steps_next"])
+    return lines
+
+def _case_groups(facts):
+    """タスクを案件名ごとにまとめる(同じ「週報に書く案件名」のタスクは1つの案件。出てきた順)。"""
+    groups = {}
+    for f in facts:
+        groups.setdefault(f["title"], []).append(f)
+    return list(groups.items())
+
+def team_material_text(material, period, created_on=None):
+    """チーム全体の材料(コードで集計した数値＋「チーム週報の対象」のタスクの案件ごとの状況)をテキストにする。"""
     team = material["team"]
     names = "、".join(p["name"] for p in material["persons"])
     lines = [
         "期間: {}".format(period),
+    ] + _created_line(created_on) + [
         "対象者: {}名（{}）".format(team["person_count"], names),
         "",
     ]
-    _section(lines, "チーム全体の集計（システムで集計済み。複数担当のタスクは1件として数える）", [
+    lines.append("[案件ごとの状況（期間内に動きのあった案件。◆ が案件名）]")
+    for name, items in _case_groups(team["active_tasks"]):
+        if len(items) == 1:
+            lines.append("◆" + _case_head(items[0], name))
+            lines.extend("　・" + detail for detail in _case_details(items[0]))
+            continue
+        lines.append("◆{}（タスク {}件）".format(name, len(items)))
+        for f in items:
+            lines.append("　▼" + _case_head(f, f["task_title"]))
+            lines.extend("　　・" + detail for detail in _case_details(f))
+    if not team["active_tasks"]:
+        lines.append("・なし")
+    lines.append("")
+    _section(lines, "期間内に動きの無かった未完了の案件", [
+        _case_head(f, f["title"]) + "".join(
+            " ／ これからの手順（予定 {}）: {}".format(s["label"], s["title"]) for s in f["steps_next"][:1])
+        for f in team["quiet_tasks"]
+    ])
+    _section(lines, "チーム全体の集計（システムで集計済み。上の案件〔チーム週報の対象のタスク〕の中で数える。"
+                    "複数担当のタスクは1件として数える）", [
         "期間内に完了: {}件".format(team["completed"]),
         "期間内に着手（進行中になった）: {}件".format(team["started"]),
         "期間内に新規登録: {}件".format(team["created"]),
@@ -9416,11 +9639,6 @@ def team_material_text(material, person_texts, period):
             f["title"], f["assignees"] or "未割当", f["due_label"], f["status"])
         for f in team["overdue_tasks"]
     ])
-    lines.append("[各メンバーの週報（個人分）]")
-    for name, text in person_texts:
-        lines.append("【{}】".format(name))
-        lines.append(text.strip())
-        lines.append("")
     return "\n".join(lines).strip()
 
 # ---- ルールベースの文章(AIが使えないときの代替) ----
@@ -9444,6 +9662,7 @@ def person_rule_text(p):
         _title, items = by_task.setdefault(c.get("task_id", c["task"]), (c["task"], []))
         items.append("{} {}（{}）".format(_mmdd(c["at"]), c["text"], c["author"]))
     results.extend("{}: {}".format(title, " ／ ".join(items)) for title, items in by_task.values())
+    results.extend("{}: 手順「{}」を完了（{}）".format(s["task"], s["title"], _mmdd(s["at"])) for s in p["steps_done"])
 
     changes = ["{} {} → {}".format(_mmdd(c["at"]), c["task"], c["status"]) for c in p["changes"]]
     changes.extend("新規登録: {}（{}）".format(f["title"], f["initial_status"]) for f in p["created"])
@@ -9454,6 +9673,8 @@ def person_rule_text(p):
         issues.append("今週の進捗記載なし: {}".format("、".join(f["title"] for f in p["silent"])))
 
     plans = ["期限が近い: {}（期限 {}）".format(f["title"], f["due_label"]) for f in p["due_soon"]]
+    plans.extend("{}: {}（予定 {}{}）".format(s["task"], s["title"], s["label"], "・予定日超過" if s["late"] else "")
+                 for s in p["steps_next"])
 
     lines = []
     _block(lines, "今週の実績", results)
@@ -9473,10 +9694,30 @@ def no_activity_text(p):
     ])
     return "\n".join(lines)
 
+NO_TEAM_TASKS = ("チーム週報の対象のタスクがありません（タスクの編集の画面で「チーム週報の対象にする」にチェックを"
+                 "入れたタスクが、ここに書かれます）")
+
+def _case_rule_line(f):
+    """チーム全体の文章(ルールベース)の案件1件の行。"""
+    parts = []
+    if f["completed_in"]:
+        parts.append("完了" + ("（成果: {}）".format(_outcome(f)) if _outcome(f) else ""))
+    parts.extend("{} {}".format(_mmdd(c["at"]), c["text"]) for c in f["comments"])
+    parts.extend("手順「{}」を完了（{}）".format(s["title"], _mmdd(s["at"])) for s in f["steps_done"])
+    if not parts and f["changes"]:
+        parts.append("ステータスを「{}」に変更".format(f["changes"][-1]["status"]))
+    if not parts and f["created_in"]:
+        parts.append("新規登録")
+    return "{}【{}】（担当 {}・期限 {}）: {}".format(
+        f["title"], f["status"], f["assignees"] or "未割当", f["due_label"], " ／ ".join(parts))
+
 def team_rule_text(material, period):
     """チーム全体の文章(ルールベース)。"""
     team = material["team"]
     lines = []
+    if not team["tasks"]:
+        _block(lines, "全体の状況（{}・対象 {}名）".format(period, team["person_count"]), [NO_TEAM_TASKS])
+        return "\n".join(lines)
     _block(lines, "全体の状況（{}・対象 {}名）".format(period, team["person_count"]), [
         "完了 {}件 ／ 着手 {}件 ／ 新規 {}件 ／ 進行中 {}件 ／ 保留 {}件 ／ 期限超過 {}件".format(
             team["completed"], team["started"], team["created"],
@@ -9490,6 +9731,7 @@ def team_rule_text(material, period):
         for f in team["completed_tasks"]
     )
     _block(lines, "今週完了したタスクと成果", results)
+    _block(lines, "案件ごとの状況", [_case_rule_line(f) for f in team["active_tasks"]])
     _block(lines, "課題・遅れ", [
         "期限超過: {}（担当 {}・期限 {}）".format(
             f["title"], f["assignees"] or "未割当", f["due_label"])
@@ -9531,54 +9773,67 @@ class _AiSession:
         self.used = 0
         self.fallback = 0
 
-    def write(self, messages, rule_text):
-        """AIで書く。使えなければ rule_text を使う。戻り値: (本文, 注記〔AIで書けたときは None〕)"""
+    def write(self, messages, rule_text, accept=None):
+        """AIで書く。使えなければ rule_text を使う。戻り値: (本文, 注記〔AIで書けたときは None〕)
+
+        accept(本文) が偽を返す応答(見本の書式の記号で読める段落が1つも無い。6-9)は、使えない応答として扱う。
+        """
         if not self.configured:
             self.fallback += 1
             return rule_text, NOTE_AI_OFF
         text, error = ai_chat(messages)
         text = _clean_ai_reply(text) if error is None else ""
-        if text:
+        if text and (accept is None or accept(text)):
             self.used += 1
             return text, None
         if self.error is None:
-            self.error = error or "AIの応答が空でした。"
+            self.error = error or ("AIの応答を週報として読めませんでした。" if text else "AIの応答が空でした。")
         self.fallback += 1
         return rule_text, NOTE_AI_FAILED
 
-def write_report(material, settings, created_on):
+def write_report(material, settings, created_on, style=None):
     """材料から、チーム全体と各人の文章を作る。
 
+    style は過去の週報(Word)の見本から作った書き方の手本(6-9 の WeeklyStyle。None ならテキストの見本を使う)。
+    手本があるときの AI の文章は、行の先頭に見本の書式の記号([見出し1] など)が付く(build_docx が Word の書式にする)。
     戻り値: {"team": {"text", "note"}, "persons": [{"name", "text", "note"}],
-             "ai_configured", "ai_error", "ai_used", "ai_fallback"}
+             "ai_configured", "ai_error", "ai_used", "ai_fallback", "samples": 手本にした見本(Word)の数}
     """
     period = period_label(material["start"], material["end"])
     ai = _AiSession()
+    accept = style.valid if style is not None else None
+
+    def ask(name, sample, material_text, instruction, mimic_instruction, rule_text):
+        guidelines = _fill(settings["guidelines"], period, name, created_on)
+        if style is not None:
+            messages = style.messages(guidelines, material_text, mimic_instruction)
+        else:
+            messages = _messages(_fill(sample, period, name, created_on), guidelines, material_text, instruction)
+        return ai.write(messages, rule_text, accept)
 
     persons = []
     for p in material["persons"]:
         if not p["has_activity"]:
             persons.append({"name": p["name"], "text": no_activity_text(p), "note": None})
             continue
-        messages = _messages(
-            _fill(settings["person_sample"], period, p["name"], created_on),
-            _fill(settings["guidelines"], period, p["name"], created_on),
-            person_material_text(p, period),
+        text, note = ask(
+            p["name"], settings["person_sample"], person_material_text(p, period, created_on),
             "上の材料だけを使って、{}の週報（個人分）を【見本】の見出し・順序・口調・分量に"
             "合わせて作成してください。氏名の見出しは不要です。".format(p["name"]),
-        )
-        text, note = ai.write(messages, person_rule_text(p))
+            MIMIC_PERSON_INSTRUCTION.format(name=p["name"]), person_rule_text(p))
         persons.append({"name": p["name"], "text": text, "note": note})
 
-    team_name = "チーム全体"
-    messages = _messages(
-        _fill(settings["team_sample"], period, team_name, created_on),
-        _fill(settings["guidelines"], period, team_name, created_on),
-        team_material_text(material, [(p["name"], p["text"]) for p in persons], period),
-        "上の材料だけを使って、チーム全体の週報を【見本】の見出し・順序・口調・分量に"
-        "合わせて作成してください。メンバー別の集計表はシステムが別に付けるため、表は作らないでください。",
-    )
-    text, note = ai.write(messages, team_rule_text(material, period))
+    if material["team"]["tasks"]:
+        table_note = ("メンバー別の集計表はシステムが別に付けるため、表は作らないでください。"
+                      if settings.get("member_table", True) else "表は作らないでください。")
+        text, note = ask(
+            "チーム全体", settings["team_sample"], team_material_text(material, period, created_on),
+            "上の材料だけを使って、チーム全体の週報を【見本】の見出し・順序・口調・分量に"
+            "合わせて作成してください。案件名は、材料の「◆」の行の名前をそのまま使ってください。" + table_note,
+            MIMIC_TEAM_INSTRUCTION, team_rule_text(material, period))
+    else:
+        # チーム週報の対象のタスクが無い: AI を呼ばず、その旨を書く
+        text, note = team_rule_text(material, period), None
 
     return {
         "team": {"text": text, "note": note},
@@ -9587,6 +9842,7 @@ def write_report(material, settings, created_on):
         "ai_error": ai.error,
         "ai_used": ai.used,
         "ai_fallback": ai.fallback,
+        "samples": style.total if style is not None else 0,
     }
 
 # ==== 6-6. 週報: Word(.docx)の作成 ================================================================
@@ -9597,6 +9853,7 @@ def write_report(material, settings, created_on):
 #   Markdown の記号(行頭の #・**)は取り除く
 # Word(XML)に入れられない制御文字(貼り付けた端末出力の ESC など)は、すべての文字列から取り除く
 # (1文字でも残っていると文書全体が作成できないため)。
+# 過去の週報(Word)の見本があるとき(6-9)は、その Word を土台にして作る(build_mimic_docx。作れなければここの作り方)。
 
 FONT_NAME = "Yu Gothic"
 FONT_SIZE = Pt(10.5)
@@ -9640,8 +9897,14 @@ def _new_document(title, author="", created_at=None):
     section.page_width, section.page_height = Mm(210), Mm(297)
     for side in ("left_margin", "right_margin", "top_margin", "bottom_margin"):
         setattr(section, side, Mm(20))
+    _set_document_properties(doc, title, author, created_at)
+    return doc
 
-    # 文書のプロパティ: python-docx の見本の値(作成者 python-docx・2013年の作成日時など)を残さない
+def _set_document_properties(doc, title, author="", created_at=None):
+    """文書のプロパティ(題名・作成者・作成日時)を設定する。
+
+    python-docx の見本の値(作成者 python-docx・2013年の作成日時など)や、土台にした見本(6-9)の値を残さない。
+    """
     props = doc.core_properties
     props.title = title
     props.author = author
@@ -9656,7 +9919,6 @@ def _new_document(title, author="", created_at=None):
             stamp = created_at
         props.created = stamp
         props.modified = stamp
-    return doc
 
 def _add_small(doc, text, gray=False, italic=False):
     """小さめ(9pt)の1段落(注記・作成日時・チーム合計)。gray は灰色、italic は斜体。"""
@@ -9688,6 +9950,11 @@ def add_text(doc, text):
         else:
             doc.add_paragraph(line)
 
+def _member_table_rows(rows):
+    """メンバー別の集計表の行(TABLE_HEADERS の順の文字列)。"""
+    return [[r["name"], str(r["completed"]), str(r["doing"]), str(r["overdue"]), str(r["comments"]),
+             "{:.1f}".format(r["total_h"]), "{:.1f}".format(r["spare"])] for r in rows]
+
 def _add_member_table(doc, rows):
     """メンバー別の集計表(コードで集計した値をそのまま載せる)。"""
     table = doc.add_table(rows=1, cols=len(TABLE_HEADERS))
@@ -9697,11 +9964,7 @@ def _add_member_table(doc, rows):
         run = cell.paragraphs[0].add_run(header)
         run.bold = True
         cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-    for r in rows:
-        values = [
-            r["name"], str(r["completed"]), str(r["doing"]), str(r["overdue"]),
-            str(r["comments"]), "{:.1f}".format(r["total_h"]), "{:.1f}".format(r["spare"]),
-        ]
+    for values in _member_table_rows(rows):
         for i, (cell, value) in enumerate(zip(table.add_row().cells, values)):
             cell.text = _xml_text(value)
             if i > 0:
@@ -9710,7 +9973,7 @@ def _add_member_table(doc, rows):
 
 def _team_total_line(team):
     return (
-        "チーム合計（複数担当のタスクは1件）: 完了 {}件・着手 {}件・新規 {}件・"
+        "チーム合計（チーム週報の対象のタスク。複数担当のタスクは1件）: 完了 {}件・着手 {}件・新規 {}件・"
         "進行中 {}件・保留 {}件・期限超過 {}件 ／ 成果（期間内に完了・年換算）: "
         "金額 {:,.0f} ￥/年・時間 {:,.1f} ｈ/年"
     ).format(
@@ -9718,8 +9981,21 @@ def _team_total_line(team):
         team["hold"], team["overdue"], team["money_act"], team["hour_act"],
     )
 
-def build_docx(material, written, created_at, app_name):
-    """週報の .docx を作ってバイト列で返す。"""
+def build_docx(material, written, created_at, app_name, member_table=True, style=None):
+    """週報の .docx を作ってバイト列で返す。
+
+    member_table : チーム全体の文章の後に「メンバー別の集計」の表を付けるか(設定の member_table)
+    style        : 過去の週報(Word)の見本から作った書き方の手本(6-9)。あれば見本の Word を土台にして作る。作れなかった
+                   ときは、ここの書式(■ 見出し・「・」箇条書き)で作り、written["style_failed"] を True にする
+    """
+    if style is not None:
+        try:
+            return build_mimic_docx(style, material, written, created_at, app_name, member_table)
+        except Exception:
+            current_app.logger.warning("週報: 見本（Word）の書式で作れなかったため、標準の書式で作ります。", exc_info=True)
+            written["style_failed"] = True
+            written = dict(written, team=dict(written["team"], text=style.to_plain(written["team"]["text"])),
+                           persons=[dict(p, text=style.to_plain(p["text"])) for p in written["persons"]])
     period = period_label(material["start"], material["end"])
     doc = _new_document("週報 {}".format(period), author=_xml_text(app_name), created_at=created_at)
 
@@ -9733,9 +10009,10 @@ def build_docx(material, written, created_at, app_name):
         _add_note(doc, team_text["note"])
     add_text(doc, team_text["text"])
 
-    doc.add_paragraph("■メンバー別の集計（システム集計）", style="Heading 2")
-    _add_member_table(doc, material["team"]["rows"])
-    _add_small(doc, _team_total_line(material["team"]))
+    if member_table:
+        doc.add_paragraph("■メンバー別の集計（システム集計）", style="Heading 2")
+        _add_member_table(doc, material["team"]["rows"])
+        _add_small(doc, _team_total_line(material["team"]))
 
     for person in written["persons"]:
         doc.add_page_break()
@@ -9801,6 +10078,10 @@ def _weekly_summary(written, users, send_message=None):
             written["ai_fallback"], written["ai_error"] or "AIの呼び出しに失敗"))
     else:
         parts.append("AI整形 {}件".format(written["ai_used"]))
+    if written.get("style_failed"):
+        parts.append("見本（Word）の書式で作れなかったため標準の書式で作成")
+    elif written.get("samples"):
+        parts.append("見本（Word）{}件の書き方で作成".format(written["samples"]))
     return " ／ ".join(parts)
 
 def _build_weekly(app, start, end, send_date):
@@ -9810,10 +10091,12 @@ def _build_weekly(app, start, end, send_date):
     if not users:
         raise WeeklyError("週報の対象者が選択されていません。設定画面で対象者を選んで保存してください。")
 
+    style = load_weekly_style()   # 過去の週報(Word)の見本(6-9。使わない・読めないときは None)
     material = collect_weekly_material(start, end, users)
-    written = write_report(material, settings, send_date)
+    written = write_report(material, settings, send_date, style)
     return {
-        "data": build_docx(material, written, datetime.now(), display_app_name(app)),
+        "data": build_docx(material, written, datetime.now(), display_app_name(app),
+                           settings.get("member_table", True), style),
         "filename": build_weekly_filename(settings["filename_pattern"], start, end, send_date),
         "subject": build_weekly_subject(settings["subject_pattern"], start, end, send_date),
         "body": render_pattern(settings["mail_body"], start, end, send_date),
@@ -9869,12 +10152,21 @@ def start_weekly_background(app, start, end, trigger, deliver, send_date=None):
 # 今すぐ作成〔download=Word をダウンロード / test=テスト送信 / send=本番送信〕)と、入力中のファイル名・件名のプレビュー
 # (JSON。「設定」のタブ〔/weekly/settings。表示と保存は 11-3〕で使う)。マネージャーのみ。
 
-weekly_bp = managers_blueprint("weekly", "/weekly")  # マネージャーのみ(2-5)
+weekly_bp = managers_blueprint("weekly", "/weekly")  # マネージャーのみ(2-5)。「見本（Word）」のタブのルートは 6-9
 
 RUN_MAX_DAYS = 366
 # 「今すぐ作成」で指定できる期間の終わりの上限(期限が近いタスク〔終わりの DUE_SOON_DAYS 日後まで〕や
 # 期限超過〔終わりの翌日より前〕の判定で、date.max を超える日付を計算しないように)
 RUN_LAST_DAY = date.max - timedelta(days=DUE_SOON_DAYS + 1)
+
+def _open_team_task_count(users):
+    """対象者(users)が担当する未完了のタスクのうち、チーム週報の対象(Task.in_team_report)の数。"""
+    ids = [u.id for u in users]
+    if not ids:
+        return 0
+    tasks = (Task.query.filter(Task.status != STATUS_DONE, Task.assignees.any(User.id.in_(ids)))
+             .options(selectinload(Task.report)).all())
+    return sum(1 for t in tasks if t.in_team_report)
 
 def _render_weekly(settings):
     """週報の「作成・送信」のタブを表示する(実行と状況だけ。設定は「設定」のタブ)。"""
@@ -9895,6 +10187,8 @@ def _render_weekly(settings):
         upcoming_period=upcoming_period,
         run_from=run_from,
         run_to=run_to,
+        samples=weekly_style_status(),                    # 過去の週報(Word)の見本の状況(6-9)
+        team_task_count=_open_team_task_count(selected),  # チーム週報の対象の未完了のタスクの数
         **ai_context(),
         **mail_feature_context(WEEKLY_JOB, settings, upcoming)
     )
@@ -9968,6 +10262,1396 @@ def weekly_run_now():
         start_weekly_background(app, start, end, trigger, action), "weekly.index",
         "{}を開始しました（期間 {}）。結果は「前回の結果」に表示されます"
         "（作成に数十秒〜数分かかる場合があります。画面を再読み込みして確認してください）。".format(label, period_label(start, end)))
+
+# ==== 6-9. 週報: 過去の週報(Word)の書き方を真似る =================================================
+# 「見本（Word）」のタブ(/weekly/samples)に過去の週報の Word(.docx)を入れておくと、週報をその書き方に合わせて作る。
+# 章立て・分量・言い回しは AI に見本として渡して真似させ、文字の大きさ・フォント・見出しや箇条書きの書式・表・
+# ページの設定は、見本の Word そのものを土台にして再現する。チーム全体・個人のどちらにも同じ見本を使う。
+# - 見本は instance/weekly_samples/ に「<番号>.docx」で置き、一覧と設定(使う/使わない・AI に送る見本の量・書式の元に
+#   する見本)は instance/weekly_samples.json に書く(DB は使わない。Git 管理外)
+# - 読み取り(SampleDoc): 本文の段落を「書式」(スタイル・配置・字下げ・番号/記号・文字の大きさ・太字・色・フォント)
+#   ごとにまとめ、題名・見出し・箇条書き・番号・本文の記号([見出し1] など)を付ける。表は [表1]〜[表終] と [行]
+# - AI には、見本を「[記号] 文章」の行にしたものを渡し、同じ記号を付けて書かせる(MIMIC_SYSTEM_PROMPT)
+# - Word(_MimicWriter): 書式の元にする見本を開いて本文を空にし、AI の文章の行ごとに、その記号の段落(見本の中の最初の
+#   もの)を写して文字だけを入れ替える。ページの設定・ヘッダー/フッター・スタイル・番号の定義は見本のまま
+# - AI が使えない部分(ルールベースの文章)も、■ を見出し・「・」を箇条書きの書式に当てはめて、同じ Word に入れる
+# - 見本を読めない・Word を作れないときは、今までの作り方(6-6)に戻す(週報を作れなくしない)
+
+WEEKLY_SAMPLE_DIR = "weekly_samples"
+WEEKLY_SAMPLE_INDEX = "weekly_samples.json"
+WEEKLY_SAMPLE_LABEL = "週報の見本（Word）の一覧"
+WEEKLY_SAMPLE_MAX_FILES = 15                        # 置いておける見本の数
+WEEKLY_SAMPLE_MAX_BYTES = 5 * 1000 * 1000           # 見本1つの大きさの上限
+WEEKLY_SAMPLE_UPLOAD_MAX_BYTES = 40 * 1000 * 1000   # 1回のアップロードの大きさの上限(MAX_CONTENT_LENGTH より大きい)
+WEEKLY_SAMPLE_UNZIPPED_MAX = 80 * 1000 * 1000       # 見本(zip)を展開した大きさの上限
+WEEKLY_SAMPLE_BLOCKS_MAX = 3000                     # 見本1つの段落と表の数の上限
+WEEKLY_SAMPLE_NAME_MAX = 120                        # 一覧に残すファイル名の長さ
+# AI の1回の呼び出しで送る見本の量(文字数。書式の元の見本 → 新しく入れた順に、この量に収まる分だけ送る)
+SAMPLE_BUDGET_DEFAULT = 20000
+SAMPLE_BUDGET_MIN, SAMPLE_BUDGET_MAX = 2000, 80000
+SAMPLE_CLASS_MAX = 14       # 記号を付ける書式の数(これより多い文書は、段落の多い書式だけを残して近い書式にまとめる)
+SAMPLE_BLANK_RUN_MAX = 2    # 続けて書く空の行の数
+SAMPLE_EXAMPLE_MAX = 40     # 画面に出す書式の例の文字数
+
+class WeeklySampleError(Exception):
+    """見本(Word)として読めない(利用者に伝える想定内のエラー)。"""
+
+# ---- Word の XML の小道具 ----
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_W14 = "{http://schemas.microsoft.com/office/word/2010/wordml}"
+_MC_ALT = "{http://schemas.openxmlformats.org/markup-compatibility/2006}AlternateContent"
+_WP_DOCPR = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}docPr"
+_XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+_NUMBERING_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering"
+_SAMPLE_GRAPHIC_TAGS = (_W + "drawing", _W + "pict", _W + "object", _MC_ALT)
+# 写した段落・表から取り除くもの(文書の中で1つだけのもの: 節の区切り・しおり・コメントの範囲・変更の記録)
+_CLONE_DROP_TAGS = frozenset(_W + name for name in (
+    "sectPr", "bookmarkStart", "bookmarkEnd", "commentRangeStart", "commentRangeEnd", "commentReference",
+    "proofErr", "permStart", "permEnd", "pPrChange", "rPrChange", "lastRenderedPageBreak"))
+
+def _wval(el, tag, attr="val"):
+    """el の子 w:tag の属性の値(無ければ None)。"""
+    if el is None:
+        return None
+    child = el.find(_W + tag)
+    return None if child is None else child.get(_W + attr)
+
+def _wflag(el, tag):
+    """太字などのオン/オフ(指定が無ければ None)。"""
+    if el is None:
+        return None
+    child = el.find(_W + tag)
+    if child is None:
+        return None
+    return child.get(_W + "val") not in ("0", "false", "off")
+
+def _sample_runs(p):
+    """段落の中の文字の並び(w:r。図・テキストボックスの中と、削除の記録の中は除く)。"""
+    runs = []
+
+    def walk(el):
+        for child in el:
+            tag = child.tag
+            if not isinstance(tag, str) or tag in _SAMPLE_GRAPHIC_TAGS or \
+                    tag in (_W + "pPr", _W + "del", _W + "moveFrom"):
+                continue
+            if tag == _W + "r":
+                runs.append(child)
+            else:
+                walk(child)
+
+    walk(p)
+    return runs
+
+def _run_text(r):
+    """w:r の文字(タブは \\t、段落の中の改行は \\n)。"""
+    out = []
+    for child in r:
+        tag = child.tag
+        if tag == _W + "t":
+            out.append(child.text or "")
+        elif tag == _W + "tab":
+            out.append("\t")
+        elif tag in (_W + "br", _W + "cr"):
+            if child.get(_W + "type") in (None, "textWrapping"):
+                out.append("\n")
+        elif tag == _W + "noBreakHyphen":
+            out.append("-")
+    return "".join(out)
+
+def _para_text(p):
+    """段落の文字(Word に入れられない制御文字と、終わりの空白は除く)。"""
+    return CONTROL_CHARS.sub("", "".join(_run_text(r) for r in _sample_runs(p))).rstrip()
+
+def _main_rpr(p):
+    """段落の文字の書式(w:rPr)。文字のいちばん多い w:r のもの(文字の無い段落は段落記号の書式)。無ければ None。"""
+    best, best_len = None, 0
+    for r in _sample_runs(p):
+        size = len(_run_text(r))
+        if size > best_len:
+            best, best_len = r, size
+    if best is not None:
+        return best.find(_W + "rPr")
+    ppr = p.find(_W + "pPr")
+    return ppr.find(_W + "rPr") if ppr is not None else None
+
+def _table_rows(tbl):
+    """表の文字 [[セルの文字(段落は改行で区切る), ...], ...](横に結合したセルは1つ)。"""
+    rows = []
+    for tr in tbl.findall(_W + "tr"):
+        cells = []
+        for tc in tr.findall(_W + "tc"):
+            texts = [_para_text(p) for p in tc.findall(_W + "p")]
+            while texts and not texts[-1].strip():
+                texts.pop()
+            cells.append("\n".join(texts))
+        rows.append(cells)
+    return rows
+
+def _clean_clone(el):
+    """写した段落・表から、文書の中で1つだけのもの(_CLONE_DROP_TAGS)と段落の番号(w14:paraId)を取り除く。"""
+    for child in list(el.iter()):
+        if not isinstance(child.tag, str):
+            continue
+        if child.tag in _CLONE_DROP_TAGS:
+            parent = child.getparent()
+            if parent is not None:
+                parent.remove(child)
+            continue
+        for attr in (_W14 + "paraId", _W14 + "textId"):
+            child.attrib.pop(attr, None)
+    return el
+
+def _markup_text(text):
+    """段落・セルの文字を、AI に渡す1行にする(段落の中の改行は <br>、タブは <tab>)。"""
+    return (text or "").replace("\n", "<br>").replace("\t", "<tab>")
+
+# ---- 段落の書式(見本の読み取り) ----
+SAMPLE_TITLE, SAMPLE_HEADING, SAMPLE_BULLET, SAMPLE_NUMBER, SAMPLE_BODY = "title", "heading", "bullet", "number", "body"
+SAMPLE_KIND_LABELS = {SAMPLE_TITLE: "題名", SAMPLE_HEADING: "見出し", SAMPLE_BULLET: "箇条書き",
+                      SAMPLE_NUMBER: "番号", SAMPLE_BODY: "本文"}
+SAMPLE_KIND_BY_LABEL = {label: kind for kind, label in SAMPLE_KIND_LABELS.items()}
+# 記号の無い行・一覧に無い記号を当てはめる書式の種類(左から順に、見本にあるものを使う)
+_SAMPLE_KIND_FALLBACK = {
+    SAMPLE_TITLE: (SAMPLE_TITLE, SAMPLE_HEADING, SAMPLE_BODY),
+    SAMPLE_HEADING: (SAMPLE_HEADING, SAMPLE_TITLE),
+    SAMPLE_BULLET: (SAMPLE_BULLET, SAMPLE_NUMBER, SAMPLE_BODY),
+    SAMPLE_NUMBER: (SAMPLE_NUMBER, SAMPLE_BULLET, SAMPLE_BODY),
+    SAMPLE_BODY: (SAMPLE_BODY,),   # 本文の書式が無い文書では、文書の既定の書式の段落にする(番号・記号を付けない)
+}
+_HEADING_LEVEL_UNKNOWN = 99   # スタイル・アウトラインで段の分からない見出し(文字の大きい順に並べる)
+
+# 段落の書式の印(同じ印の段落を1つの書式とする)。num は自動の番号・記号 (種類, numFmt, lvlText, 段) または None
+_Sig = namedtuple("_Sig", "style jc ind outline num size bold italic underline color font")
+
+_SAMPLE_BULLET_MARK = re.compile(r"^[\s　]*[・◦•▪‣*＊※\-–—−‐]")
+_SAMPLE_HEAD_MARK = re.compile(
+    r"^[\s　]*(?:[■□◆◇●○◯◎★☆▼▽▶【〔《〈＜<]"
+    r"|[0-9０-９]{1,2}[.．、)）]|[(（][0-9０-９a-zA-Zａ-ｚＡ-Ｚ]{1,2}[)）]|[①-⑳]"
+    r"|第[0-9０-９一二三四五六七八九十]+|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]+[.．、]?)")
+
+class _SampleClass:
+    """見本の中の1つの書式(同じ印の段落のまとまり)。tag は AI に渡す記号([見出し1] の「見出し1」)。"""
+
+    def __init__(self, sig, first, proto, num_id, ilvl):
+        self.sig = sig
+        self.first = first        # 最初に出てくる位置(blocks の番号)
+        self.proto = proto        # 写す元の段落(最初に出てきた段落の w:p)
+        self.num_id = num_id      # 自動の番号・記号の並び(numId。無ければ None)
+        self.ilvl = ilvl
+        self.texts = []
+        self.kind = SAMPLE_BODY
+        self.level = 0
+        self.size = 21            # 文字の大きさ(半ポイント)
+        self.bold = False
+        self.tag = ""
+        self.order = 1            # 同じ種類の中での順番(1から)
+
+    @property
+    def auto_mark(self):
+        """行頭の番号・記号を Word が自動で付ける書式か。"""
+        return self.sig.num is not None
+
+    def describe(self):
+        """AI に渡す書式の説明(「見出し（12pt・太字）」)。"""
+        parts = ["{:g}pt".format(self.size / 2)]
+        if self.bold:
+            parts.append("太字")
+        if self.sig.jc == "center":
+            parts.append("中央")
+        elif self.sig.jc in ("right", "end"):
+            parts.append("右寄せ")
+        if self.sig.num is not None:
+            parts.append("行頭の記号は Word が自動で付けるので書かない" if self.sig.num[0] == "bullet"
+                         else "行頭の番号は Word が自動で付けるので書かない")
+        return "{}（{}）".format(SAMPLE_KIND_LABELS[self.kind], "・".join(parts))
+
+def _to_level(value):
+    try:
+        return max(0, min(int(value), 8))
+    except (TypeError, ValueError):
+        return 0
+
+class SampleDoc:
+    """見本(Word)1つを読んだもの(本文の段落・表の並びと、段落の書式ごとのまとまり)。
+
+    blocks  : 本文の並び。{"type": "p", "el", "text", "sig", "num_id", "cls"} / {"type": "blank", "el"} /
+              {"type": "figure", "el", "index"}(図だけの段落) / {"type": "table", "el", "rows", "index"}
+    classes : 書式のまとまり(_SampleClass。出てくる順)。tables : 本文の表(w:tbl)。figures : 図だけの段落
+    """
+
+    def __init__(self, data):
+        try:
+            self.doc = Document(BytesIO(data))
+            body = self.doc.element.body
+        except Exception as exc:
+            raise WeeklySampleError("Word のファイル（.docx）として読めませんでした。") from exc
+        self._read_styles()
+        self._read_numbering()
+        self.blocks, self.tables, self.figures = [], [], []
+        self._read(body)
+        self.classes = self._classify()
+
+    # -- スタイル・番号の定義 --
+    def _read_styles(self):
+        """段落スタイル {styleId: {"name", "based", "ppr", "rpr"}}・既定の段落スタイル・文書の既定の文字の大きさ。"""
+        self.styles, self.default_style, self.default_size = {}, None, None
+        try:
+            root = self.doc.styles.element
+        except Exception:   # スタイルの無い文書
+            return
+        for st in root.findall(_W + "style"):
+            if st.get(_W + "type") != "paragraph":
+                continue
+            sid = st.get(_W + "styleId")
+            self.styles[sid] = {"name": _wval(st, "name") or "", "based": _wval(st, "basedOn"),
+                                "ppr": st.find(_W + "pPr"), "rpr": st.find(_W + "rPr")}
+            if st.get(_W + "default") in ("1", "true", "on"):
+                self.default_style = sid
+        defaults = root.find(_W + "docDefaults")
+        if defaults is not None:
+            rpr_default = defaults.find(_W + "rPrDefault")
+            self.default_size = _wval(rpr_default.find(_W + "rPr") if rpr_default is not None else None, "sz")
+
+    def _read_numbering(self):
+        """番号・記号の定義: numbering(要素。無ければ None)・nums {numId: (abstractNumId, w:num)}・
+        abstracts {abstractNumId: {段: {"fmt", "text", "start", "style"}}}。"""
+        self.numbering, self.nums, self.abstracts = None, {}, {}
+        try:
+            root = self.doc.part.part_related_by(_NUMBERING_REL).element
+        except Exception:   # 番号・記号の定義の無い文書
+            return
+        self.numbering = root
+        for ab in root.findall(_W + "abstractNum"):
+            levels = {}
+            for lvl in ab.findall(_W + "lvl"):
+                levels[_to_level(lvl.get(_W + "ilvl"))] = {
+                    "fmt": _wval(lvl, "numFmt") or "decimal", "text": _wval(lvl, "lvlText") or "",
+                    "start": _wval(lvl, "start"), "style": _wval(lvl, "pStyle")}
+            self.abstracts[ab.get(_W + "abstractNumId")] = levels
+        for num in root.findall(_W + "num"):
+            self.nums[num.get(_W + "numId")] = (_wval(num, "abstractNumId"), num)
+
+    def _style_chain(self, style_id):
+        """スタイルと、その元のスタイル(basedOn)を順に返す。"""
+        seen = set()
+        while style_id and style_id in self.styles and style_id not in seen:
+            seen.add(style_id)
+            info = self.styles[style_id]
+            yield info
+            style_id = info["based"]
+
+    # -- 本文 --
+    def _read(self, parent):
+        for child in parent:
+            tag = child.tag
+            if tag == _W + "p":
+                self._read_paragraph(child)
+            elif tag == _W + "tbl":
+                self.blocks.append({"type": "table", "el": child, "rows": _table_rows(child), "index": len(self.tables)})
+                self.tables.append(child)
+            elif tag == _W + "sdt":   # コンテンツ コントロール(中の段落・表を読む)
+                content = child.find(_W + "sdtContent")
+                if content is not None:
+                    self._read(content)
+            if len(self.blocks) > WEEKLY_SAMPLE_BLOCKS_MAX:
+                raise WeeklySampleError("段落と表が多すぎます（{}個まで）。".format(WEEKLY_SAMPLE_BLOCKS_MAX))
+
+    def _read_paragraph(self, p):
+        text = _para_text(p)
+        if not text.strip():
+            if any(True for _ in p.iter(*_SAMPLE_GRAPHIC_TAGS)):
+                self.blocks.append({"type": "figure", "el": p, "index": len(self.figures)})
+                self.figures.append(p)
+            else:
+                self.blocks.append({"type": "blank", "el": p})
+            return
+        sig, num_id, ilvl = self._signature(p)
+        self.blocks.append({"type": "p", "el": p, "text": text, "sig": sig, "num_id": num_id, "ilvl": ilvl})
+
+    def _numbering_of(self, ppr, style_id):
+        """段落の自動の番号・記号 (numId, 段)。無ければ (None, 0)。段落に指定が無ければスタイルの指定を使う。"""
+        numpr = ppr.find(_W + "numPr") if ppr is not None else None
+        if numpr is not None:
+            num_id = _wval(numpr, "numId")
+            if num_id in (None, "0") or num_id not in self.nums:
+                return None, 0     # 「番号なし」の指定・定義の無い番号
+            return num_id, _to_level(_wval(numpr, "ilvl"))
+        for info in self._style_chain(style_id):
+            snum = info["ppr"].find(_W + "numPr") if info["ppr"] is not None else None
+            if snum is None:
+                continue
+            num_id = _wval(snum, "numId")
+            if num_id in (None, "0") or num_id not in self.nums:
+                return None, 0
+            ilvl = _wval(snum, "ilvl")
+            if ilvl is None:
+                # 見出しのスタイルなど: 番号の定義の中で、このスタイルに結び付いた段
+                levels = self.abstracts.get(self.nums[num_id][0]) or {}
+                return num_id, next((i for i, level in sorted(levels.items()) if level.get("style") == style_id), 0)
+            return num_id, _to_level(ilvl)
+        return None, 0
+
+    def _signature(self, p):
+        """段落の書式の印(_Sig)と、自動の番号・記号 (numId, 段)。"""
+        ppr = p.find(_W + "pPr")
+        style_id = _wval(ppr, "pStyle") or self.default_style
+        ind = ppr.find(_W + "ind") if ppr is not None else None
+        ind_key = tuple(sorted((key.rsplit("}", 1)[-1], value) for key, value in ind.attrib.items())) \
+            if ind is not None else ()
+        num_id, ilvl = self._numbering_of(ppr, style_id)
+        num_key = None
+        if num_id is not None:
+            level = (self.abstracts.get(self.nums[num_id][0]) or {}).get(ilvl) or {}
+            fmt = level.get("fmt") or "decimal"
+            if fmt == "none":
+                num_id = None
+            else:
+                num_key = ("bullet" if fmt == "bullet" else "number", fmt, level.get("text") or "", ilvl)
+        rpr = _main_rpr(p)
+        fonts = rpr.find(_W + "rFonts") if rpr is not None else None
+        font = None
+        if fonts is not None:
+            font = fonts.get(_W + "eastAsia") or fonts.get(_W + "ascii") or fonts.get(_W + "eastAsiaTheme")
+        sig = _Sig(style_id, _wval(ppr, "jc"), ind_key, _wval(ppr, "outlineLvl"), num_key, _wval(rpr, "sz"),
+                   _wflag(rpr, "b"), _wflag(rpr, "i"), _wval(rpr, "u"), _wval(rpr, "color"), font)
+        return sig, num_id, ilvl
+
+    def _effective(self, sig):
+        """文字の大きさ(半ポイント)と太字か(段落の指定 → スタイル → 文書の既定)。"""
+        size, bold = sig.size, sig.bold
+        for info in self._style_chain(sig.style):
+            if size is None:
+                size = _wval(info["rpr"], "sz")
+            if bold is None:
+                bold = _wflag(info["rpr"], "b")
+        try:
+            size = int(size if size is not None else self.default_size)
+        except (TypeError, ValueError):
+            size = 21
+        return size, bool(bold)
+
+    def _style_outline(self, sig):
+        """見出しの段(スタイルの名前「Heading 1」「見出し 1」・アウトライン レベル)。見出しでなければ None。"""
+        if sig.outline is not None:
+            return _to_level(sig.outline) + 1
+        for info in self._style_chain(sig.style):
+            match = re.match(r"(?:heading|見出し)\s*([1-9])", info["name"].strip().lower())
+            if match:
+                return int(match.group(1))
+            outline = _wval(info["ppr"], "outlineLvl")
+            if outline is not None:
+                return _to_level(outline) + 1
+        return None
+
+    # -- 書式のまとまりと記号 --
+    def _classify(self):
+        classes = {}
+        for index, block in enumerate(self.blocks):
+            if block["type"] != "p":
+                continue
+            cls = classes.get(block["sig"])
+            if cls is None:
+                cls = classes[block["sig"]] = _SampleClass(block["sig"], index, block["el"], block["num_id"],
+                                                           block["ilvl"])
+                cls.size, cls.bold = self._effective(cls.sig)
+            cls.texts.append(block["text"])
+            block["cls"] = cls
+        ordered = list(classes.values())
+        if not ordered:
+            return []
+        # 本文の文字の大きさ(番号・見出しのスタイルでない書式のうち、文字のいちばん多いもの)
+        plain = [c for c in ordered if c.sig.num is None and self._style_outline(c.sig) is None] or ordered
+        body_size = max(plain, key=lambda c: sum(len(t) for t in c.texts)).size
+        max_size = max(c.size for c in ordered)
+        has_title = False
+        for cls in ordered:
+            cls.kind, cls.level = self._kind(cls, body_size, max_size, cls is ordered[0] and not has_title)
+            has_title = has_title or cls.kind == SAMPLE_TITLE
+        if len(ordered) > SAMPLE_CLASS_MAX:
+            kept = sorted(sorted(ordered[1:], key=lambda c: -len(c.texts))[:SAMPLE_CLASS_MAX - 1] + ordered[:1],
+                          key=lambda c: c.first)
+            moved = {id(c): _nearest_class(c, kept) for c in ordered if all(c is not k for k in kept)}
+            for block in self.blocks:
+                if block["type"] == "p" and id(block["cls"]) in moved:
+                    target = moved[id(block["cls"])]
+                    target.texts.append(block["text"])
+                    block["cls"] = target
+            ordered = kept
+        _assign_sample_tags(ordered)
+        return ordered
+
+    def _kind(self, cls, body_size, max_size, may_be_title):
+        """書式の種類(題名・見出し・箇条書き・番号・本文)と見出しの段。"""
+        sig, texts = cls.sig, cls.texts
+        names = [info["name"].strip().lower() for info in self._style_chain(sig.style)]
+        if names and (names[0] in ("title", "表題", "題名") or names[0].startswith("title")):
+            return SAMPLE_TITLE, 0
+        count = len(texts)
+        average = sum(len(t) for t in texts) / count
+        ended = sum(1 for t in texts if t.rstrip().endswith(("。", ".", "．")))
+        short = average <= 40 and ended * 2 <= count
+        outline = self._style_outline(sig)
+        if outline is not None:
+            return SAMPLE_HEADING, outline
+        if sig.num is not None:
+            if sig.num[0] == "bullet":
+                return SAMPLE_BULLET, sig.num[3] + 1
+            # 自動の番号: 短くて太字・大きめなら番号付きの見出し、ほかは番号の箇条書き
+            if short and (cls.bold or cls.size > body_size):
+                return SAMPLE_HEADING, sig.num[3] + 1
+            return SAMPLE_NUMBER, sig.num[3] + 1
+        if may_be_title and count <= 2 and average <= 40 and (sig.jc == "center" or cls.size >= max_size > body_size):
+            return SAMPLE_TITLE, 0
+        if sum(1 for t in texts if _SAMPLE_BULLET_MARK.match(t)) * 2 > count:
+            return SAMPLE_BULLET, 1
+        marked = sum(1 for t in texts if _SAMPLE_HEAD_MARK.match(t))
+        if short and (cls.bold or cls.size > body_size or marked * 2 > count):
+            return SAMPLE_HEADING, _HEADING_LEVEL_UNKNOWN
+        return SAMPLE_BODY, 0
+
+    def lines(self, tag_of, table_no):
+        """本文を AI に渡す行にする。tag_of(書式) は記号、table_no(表のブロック) は表の番号(1から)。"""
+        out, blanks = [], 0
+        for block in self.blocks:
+            kind = block["type"]
+            if kind == "blank":
+                blanks += 1
+                if out and blanks <= SAMPLE_BLANK_RUN_MAX:
+                    out.append("[空行]")
+                continue
+            blanks = 0
+            if kind == "p":
+                out.append("[{}] {}".format(tag_of(block["cls"]), _markup_text(block["text"])))
+            elif kind == "figure":
+                number = table_no(block)
+                if number:
+                    out.append("[図{}]".format(number))
+            else:
+                out.append("[表{}]".format(table_no(block)))
+                out.extend("[行] " + " ｜ ".join(_markup_text(cell) for cell in row) for row in block["rows"])
+                out.append("[表終]")
+        while out and out[-1] == "[空行]":
+            out.pop()
+        return out
+
+def _assign_sample_tags(classes):
+    """書式に記号を付ける(種類ごとに1つなら「見出し」、複数なら「見出し1」「見出し2」…)。"""
+    groups = {}
+    for cls in classes:
+        groups.setdefault(cls.kind, []).append(cls)
+    for kind, items in groups.items():
+        if kind == SAMPLE_HEADING:
+            items.sort(key=lambda c: (c.level, -c.size, c.first))
+        label = SAMPLE_KIND_LABELS[kind]
+        for number, cls in enumerate(items, 1):
+            cls.order = number
+            cls.tag = label if len(items) == 1 else "{}{}".format(label, number)
+
+def _nearest_class(cls, candidates):
+    """cls にいちばん近い書式(candidates の中から。種類 → スタイル → 大きさ・太字・配置・順番)。"""
+    def score(other):
+        points = 0
+        if other.kind == cls.kind:
+            points += 8
+        elif {other.kind, cls.kind} <= {SAMPLE_BULLET, SAMPLE_NUMBER} or {other.kind, cls.kind} <= {SAMPLE_TITLE, SAMPLE_HEADING}:
+            points += 4
+        points += 2 * (other.sig.style == cls.sig.style) + 2 * (other.size == cls.size)
+        points += (other.bold == cls.bold) + (other.sig.jc == cls.sig.jc) + (other.order == cls.order)
+        return points
+    return max(candidates, key=score) if candidates else None
+
+# ---- 見本の置き場(instance/weekly_samples/) ----
+_SAMPLE_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+
+def weekly_sample_dir():
+    return os.path.join(current_app.instance_path, WEEKLY_SAMPLE_DIR)
+
+def _weekly_sample_index_path():
+    return os.path.join(current_app.instance_path, WEEKLY_SAMPLE_INDEX)
+
+def _weekly_sample_path(sample_id):
+    """見本のファイルの場所(番号は _SAMPLE_ID_RE の形だけ。利用者の付けたファイル名は使わない)。"""
+    if not _SAMPLE_ID_RE.match(sample_id or ""):
+        raise ValueError("見本の番号が正しくありません。")
+    return os.path.join(weekly_sample_dir(), sample_id + ".docx")
+
+def _normalize_weekly_samples(data):
+    """読み込んだ一覧を整える。{"enabled", "budget", "base"(書式の元の番号。見本が無ければ None), "files": [...]}。"""
+    result = {"enabled": True, "budget": SAMPLE_BUDGET_DEFAULT, "base": None, "files": []}
+    if not isinstance(data, dict):
+        return result
+    if isinstance(data.get("enabled"), bool):
+        result["enabled"] = data["enabled"]
+    if valid_int(data.get("budget"), SAMPLE_BUDGET_MIN, SAMPLE_BUDGET_MAX):
+        result["budget"] = data["budget"]
+    seen = set()
+    for row in data.get("files") if isinstance(data.get("files"), list) else []:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not _SAMPLE_ID_RE.match(row["id"]) \
+                or row["id"] in seen:
+            continue
+        seen.add(row["id"])
+        result["files"].append({
+            "id": row["id"],
+            "name": str(row.get("name") or "")[:WEEKLY_SAMPLE_NAME_MAX] or "（名前なし）",
+            "size": row["size"] if _is_int(row.get("size")) else 0,
+            "sha": str(row.get("sha") or ""),
+            "chars": row["chars"] if _is_int(row.get("chars")) else 0,
+            "paragraphs": row["paragraphs"] if _is_int(row.get("paragraphs")) else 0,
+            "tables": row["tables"] if _is_int(row.get("tables")) else 0,
+            "uploaded_at": str(row.get("uploaded_at") or ""),
+            "uploaded_by": str(row.get("uploaded_by") or ""),
+        })
+    result["files"] = result["files"][:WEEKLY_SAMPLE_MAX_FILES]
+    ids = [f["id"] for f in result["files"]]
+    # 書式の元: 選んだ見本(無ければ、最後に入れた見本)
+    result["base"] = data.get("base") if data.get("base") in ids else (ids[-1] if ids else None)
+    return result
+
+def load_weekly_samples():
+    """見本の一覧と設定(ファイルが無い・読み込めないときは、見本なしの既定値)。"""
+    try:
+        data = read_json(_weekly_sample_index_path(), WEEKLY_SAMPLE_LABEL)
+    except SettingsFileError as exc:
+        current_app.logger.warning("%s（見本なしとして扱います）", exc)
+        data = None
+    return _normalize_weekly_samples(data)
+
+def weekly_samples_load_error():
+    """一覧のファイルがあるのに読み込めないときはその理由(読み込める・無いときは None)。"""
+    try:
+        read_json(_weekly_sample_index_path(), WEEKLY_SAMPLE_LABEL)
+    except SettingsFileError as exc:
+        return str(exc)
+    return None
+
+def save_weekly_samples(store):
+    write_json(_weekly_sample_index_path(), _normalize_weekly_samples(store))
+
+def read_weekly_sample(sample_id):
+    """見本の Word のバイト列(無い・読めないときは OSError)。"""
+    with open(_weekly_sample_path(sample_id), "rb") as f:
+        return f.read()
+
+def inspect_weekly_sample(data):
+    """アップロードされた見本を確かめる。戻り値: {"chars", "paragraphs", "tables"}。読めなければ WeeklySampleError。"""
+    try:
+        with zipfile.ZipFile(BytesIO(data)) as archive:
+            infos = archive.infolist()
+            names = {info.filename for info in infos}
+            total = sum(info.file_size for info in infos)
+    except (zipfile.BadZipFile, OSError, ValueError) as exc:
+        raise WeeklySampleError("Word のファイル（.docx）として読めませんでした。") from exc
+    if "word/document.xml" not in names:
+        raise WeeklySampleError("Word のファイル（.docx）ではありません。")
+    if total > WEEKLY_SAMPLE_UNZIPPED_MAX:
+        raise WeeklySampleError("ファイルの中身が大きすぎます。")
+    doc = SampleDoc(data)
+    paragraphs = [b for b in doc.blocks if b["type"] == "p"]
+    chars = sum(len(b["text"]) for b in paragraphs) + sum(
+        len(cell) for b in doc.blocks if b["type"] == "table" for row in b["rows"] for cell in row)
+    if not chars:
+        raise WeeklySampleError("本文に文章がありません（図・テキストボックスの中の文字は読みません）。")
+    return {"chars": chars, "paragraphs": len(paragraphs), "tables": len(doc.tables)}
+
+# ---- 書き方の手本(AI に渡す見本と、Word の書式の元) ----
+MIMIC_SYSTEM_PROMPT = """あなたはチームの週報を作成する担当者です。過去の週報（【見本】）と同じ人が書いたように見える週報を作ります。次のルールを必ず守ってください。
+・【材料】に書かれた事実だけを使う。材料に無いことは書かない・推測しない。
+・数値は材料に書かれたとおりに使う。新しい数値を計算・集計しない（合計・平均・割合なども出さない）。
+・【見本】は過去の週報そのもの。章立て（見出しの言葉と順序）・項目の分け方・1項目の長さと全体の分量・文体・語尾・言い回しの癖・記号や番号の付け方・日付や数値の書き方を、できるかぎり同じにする。
+・見本のどれにも共通して出てくる決まった言葉（題名・見出し・項目名・定型の書き出しや結び）は、そのまま使う。
+・見本ごとに違うところ（案件の内容・数値・日付・出来事・進み具合）は見本から決して写さず、材料から書く。
+・1行に1段落を書き、行の先頭に【書式の記号】の一覧にある記号（[本文] など）を必ず付ける。一覧に無い記号は作らない。
+・行頭の番号・記号を Word が自動で付ける書式では、番号・記号を自分で書かない。ほかの書式では、見本と同じ番号・記号を自分で書く。
+・表は、見本と同じく [表1] の行で始め、表の1行ごとに「[行] セル ｜ セル」と書き、[表終] の行で終える。セルの中の改行は <br> と書く。
+・Markdown（#、**、- など）は使わない。前置き・後書き・説明は書かず、週報の本文だけを書く。
+・見本にある項目で、材料に書くべき事実が無いものは、見本での書き方にならう（見本に例が無ければ「特になし」と書く）。"""
+
+MIMIC_TEAM_INSTRUCTION = (
+    "上の材料だけを使って、チーム全体の週報を、【見本】と同じ章立て・書式の記号・分量・言い回しで作成してください。"
+    "題名・期間・作成日などの行が見本にあれば、今回の期間・作成日に合わせて書いてください。"
+    "案件名は、材料の「◆」の行の名前をそのまま使ってください。")
+MIMIC_PERSON_INSTRUCTION = (
+    "上の材料だけを使って、{name}の個人の週報を、【見本】と同じ章立て・書式の記号・分量・言い回しで作成してください。"
+    "見本がチーム全体の週報の形でも、同じ章立てのまま、{name}の担当分だけを書きます。"
+    "題名・期間・作成日・報告者などの行が見本にあれば、今回の期間・作成日と{name}に合わせて書いてください"
+    "（最初の数行のどこかに「{name}」と書く）。")
+
+_MIMIC_TAG_RE = re.compile(r"^[\s　]*[\[［]([^\]］]{1,12})[\]］][ ]?(.*)$")
+_MIMIC_KIND_RE = re.compile(r"^(題名|見出し|箇条書き|番号|本文)([0-9]*)$")
+_MIMIC_TABLE_RE = re.compile(r"^表([0-9]*)$")
+_MIMIC_FIGURE_RE = re.compile(r"^図([0-9]*)$")
+_MIMIC_TABLE_END = ("表終", "表終わり", "表おわり", "表終り", "/表")
+_MIMIC_CELL_SEP = re.compile(r"[ 　\t]*[｜|][ 　\t]*")
+_MIMIC_BREAK_RE = re.compile(r"(<br\s*/?>|<tab>|\t)", re.IGNORECASE)
+MIMIC_NAME_LINES = 6   # 個人の週報で、氏名が書かれているかを確かめる最初の行の数
+
+class WeeklyStyle:
+    """過去の週報(Word)の見本から作った書き方の手本。
+
+    base      : 書式の元にする見本(SampleDoc)。base_data はその Word のバイト列、base_name はファイル名
+    samples   : AI に渡す見本 [(ファイル名, 「[記号] 文章」の行にした文章)](書式の元 → 新しく入れた順。budget まで)
+    sent_ids  : AI に渡す見本の番号、unread : 読めなかった見本 [(ファイル名, 理由)]
+    total     : 読めた見本の数、chars : AI に渡す見本の文字数
+    """
+
+    def __init__(self, files, base_id, budget, read=read_weekly_sample):
+        ordered = [f for f in files if f["id"] == base_id] + [f for f in reversed(files) if f["id"] != base_id]
+        self.base = self.base_data = self.base_name = self.base_id = None
+        self.unread, docs = [], []
+        for f in ordered:
+            try:
+                data = read(f["id"])
+                doc = SampleDoc(data)
+            except (OSError, ValueError, WeeklySampleError) as exc:
+                self.unread.append((f["name"], str(exc) if isinstance(exc, WeeklySampleError) else "ファイルを読めません"))
+                continue
+            if not doc.classes and not doc.tables:
+                self.unread.append((f["name"], "本文に文章がありません"))
+                continue
+            if self.base is None:
+                self.base, self.base_data, self.base_name, self.base_id = doc, data, f["name"], f["id"]
+            docs.append((f, doc))
+        if self.base is None:
+            raise WeeklySampleError("読める見本がありません。")
+        self.by_tag = {cls.tag: cls for cls in self.base.classes}
+        self.has_tables = any(doc.tables for _f, doc in docs)
+        self.total = len(docs)
+        self.samples, self.sent_ids, self.chars = [], [], 0
+        for f, doc in docs:
+            text = "\n".join(self._doc_lines(doc))
+            if self.samples and self.chars + len(text) > budget:
+                continue   # 量に収まらない見本は送らない(後の小さい見本は、収まれば送る)
+            if len(text) > budget:
+                # 書式の元の見本だけで量を超えるとき: 行の区切りで切る
+                text = text[:budget].rsplit("\n", 1)[0] + "\n（以下略）"
+            self.samples.append((f["name"], text))
+            self.sent_ids.append(f["id"])
+            self.chars += len(text)
+
+    @classmethod
+    def from_store(cls, store):
+        return cls(store["files"], store["base"], store["budget"])
+
+    # -- 見本を AI に渡す形にする --
+    def _doc_lines(self, doc):
+        if doc is self.base:
+            return doc.lines(lambda c: c.tag, lambda block: block["index"] + 1)
+        mapped = {}
+
+        def tag_of(cls):
+            if id(cls) not in mapped:
+                same = next((b for b in self.base.classes if b.sig == cls.sig), None)
+                target = same or _nearest_class(cls, self.base.classes)
+                mapped[id(cls)] = target.tag if target is not None else SAMPLE_KIND_LABELS[SAMPLE_BODY]
+            return mapped[id(cls)]
+
+        widths = [max((len(row) for row in _table_rows(tbl)), default=0) for tbl in self.base.tables]
+
+        def table_no(block):
+            if block["type"] == "figure":
+                return 0   # 書式の元でない見本の図は書かない
+            columns = max((len(row) for row in block["rows"]), default=0)
+            return next((i for i, width in enumerate(widths, 1) if width == columns), 1)
+
+        return doc.lines(tag_of, table_no)
+
+    def legend(self):
+        """書式の記号の一覧(AI に渡す説明の行)。"""
+        lines = ["[{}] {}".format(cls.tag, cls.describe()) for cls in self.base.classes]
+        lines.append("[空行] 何も書かない空の行（見本と同じところに入れる）")
+        for number in range(1, len(self.base.figures) + 1):
+            lines.append("[図{}] 見本に入っている図（見本と同じところに、この記号だけの行を書く）".format(number))
+        if self.has_tables:
+            lines.append("[表1] 〜 [表終] 表（表の1行を「[行] セル ｜ セル」と書く。表が複数あるときは見本と同じ番号）")
+        return lines
+
+    def messages(self, guidelines, material_text, instruction):
+        """AI に送る内容(書式の記号・見本・注意点・材料・依頼)。"""
+        parts = ["【書式の記号】（行の先頭に付ける。Word の書式に対応する）"] + self.legend() + [""]
+        for number, (_name, text) in enumerate(self.samples, 1):
+            parts += ["【見本{}】（過去の週報。書き方の手本。ここに書かれた中身は使わないこと）".format(number), text, ""]
+        parts += [
+            "【書く際の注意点】（補足。見本の書き方と食い違うときは、見本の書き方を優先する）",
+            guidelines.strip() or WEEKLY_NONE_TEXT,
+            "",
+            "【材料】（ここに書かれた事実だけを使うこと）",
+            material_text,
+            "",
+            instruction,
+        ]
+        return chat_messages(MIMIC_SYSTEM_PROMPT, "\n".join(parts))
+
+    # -- 文章(AI・ルールベース)を段落・表の並びにする --
+    def kind_class(self, kind, order=None):
+        """その種類の書式(無ければ近い種類。_SAMPLE_KIND_FALLBACK)。当てはめる書式が無ければ None。
+
+        order(「見出し2」の 2)があればその順番の書式。無ければ、見出し・題名は最初の書式、本文・箇条書き・番号は
+        いちばん使われている書式(文字の多いもの。右寄せの日付の行などの、少ししか使わない本文の書式にしない)。
+        """
+        for candidate in _SAMPLE_KIND_FALLBACK[kind]:
+            items = sorted((c for c in self.base.classes if c.kind == candidate), key=lambda c: c.order)
+            if not items:
+                continue
+            if order is not None:
+                return items[min(max(order, 1), len(items)) - 1]
+            if candidate in (SAMPLE_BODY, SAMPLE_BULLET, SAMPLE_NUMBER):
+                return max(items, key=lambda c: sum(len(t) for t in c.texts))
+            return items[0]
+        return None
+
+    def _tag_class(self, tag):
+        cls = self.by_tag.get(tag)
+        if cls is not None:
+            return cls
+        match = _MIMIC_KIND_RE.match(tag)
+        if not match:
+            return None
+        return self.kind_class(SAMPLE_KIND_BY_LABEL[match.group(1)], int(match.group(2)) if match.group(2) else None)
+
+    def _plain_block(self, line):
+        """記号の無い行(ルールベースの文章・AI が記号を付けなかった行): ■ は見出し、「・」は箇条書き、ほかは本文。"""
+        text = line.strip().replace("**", "")
+        is_md_heading = bool(_MD_HEADING.match(text))
+        text = _MD_HEADING.sub("", text).strip()
+        if not text or _MD_RULE.match(text):
+            return None
+        if is_md_heading or text.startswith(_HEADING_MARKS):
+            cls = self.kind_class(SAMPLE_HEADING)
+            if cls is None:
+                return ("plain", text, True)
+            # 番号を Word が自動で付ける見出しには、行頭の ■ を付けない
+            return ("p", cls, text.lstrip("■").strip() or text if cls.auto_mark else text)
+        if _BULLET_RE.match(text):
+            cls = self.kind_class(SAMPLE_BULLET)
+            if cls is not None and cls.auto_mark:
+                text = _BULLET_RE.sub("", text, count=1).strip() or text   # 記号を Word が自動で付ける
+        else:
+            cls = self.kind_class(SAMPLE_BODY)
+        return ("p", cls, text) if cls is not None else ("plain", text, False)
+
+    def parse(self, text):
+        """文章を段落・表の並びにする。
+
+        戻り値: [("p", 書式, 文字) / ("plain", 文字, 太字か)〔当てはめる書式が無い〕 / ("blank",) / ("figure", 番号) /
+                 ("table", 表の番号〔0から〕, [[セル, ...], ...])]
+        """
+        blocks, table = [], None
+        for raw in lf_text(text or "").split("\n"):
+            line = _xml_text(raw).rstrip()
+            match = _MIMIC_TAG_RE.match(line)
+            tag = unicodedata.normalize("NFKC", match.group(1)).replace(" ", "") if match else None
+            rest = match.group(2) if match else line
+            if tag == "行":
+                if table is None:
+                    table = ("table", 0, [])
+                    blocks.append(table)
+                cells = _MIMIC_CELL_SEP.split(rest.strip())
+                if len(cells) > 1 and not cells[0]:
+                    cells = cells[1:]      # 「| a | b |」の形
+                if len(cells) > 1 and not cells[-1]:
+                    cells = cells[:-1]
+                table[2].append(cells)
+                continue
+            if tag in _MIMIC_TABLE_END:
+                table = None
+                continue
+            table_match = _MIMIC_TABLE_RE.match(tag) if tag else None
+            if table_match:
+                table = ("table", max(int(table_match.group(1) or 1), 1) - 1, [])
+                blocks.append(table)
+                continue
+            table = None
+            if tag == "空行":
+                blocks.append(("blank",))
+                continue
+            figure_match = _MIMIC_FIGURE_RE.match(tag) if tag else None
+            if figure_match:
+                number = int(figure_match.group(1) or 1) - 1
+                if 0 <= number < len(self.base.figures):
+                    blocks.append(("figure", number))
+                continue
+            cls = self._tag_class(tag) if tag else None
+            if cls is not None:
+                if rest.strip():
+                    blocks.append(("p", cls, rest))
+                continue
+            if tag is not None and _MIMIC_KIND_RE.match(tag):
+                line = rest   # 記号は分かるが、当てはめる書式が無い文書(表だけの見本など): 記号を除いて書く
+            block = self._plain_block(line) if line.strip() else None
+            if block is not None:
+                blocks.append(block)
+        return [b for b in blocks if b[0] != "table" or b[2]]
+
+    def valid(self, text):
+        """AI の応答が週報として使えるか(段落か表が1つ以上ある)。"""
+        return any(b[0] in ("p", "plain", "table") for b in self.parse(text))
+
+    def to_plain(self, text):
+        """記号付きの文章を、今までの書式(■ 見出し・「・」箇条書き。6-6)の文章にする(見本の書式で作れなかったとき)。"""
+        lines = []
+        for block in self.parse(text):
+            if block[0] == "table":
+                lines.extend("・" + " ／ ".join(c.replace("<br>", " ") for c in row if c) for row in block[2])
+                continue
+            if block[0] not in ("p", "plain"):
+                continue
+            body = _MIMIC_BREAK_RE.sub(" ", block[2] if block[0] == "p" else block[1]).strip()
+            kind = block[1].kind if block[0] == "p" else (SAMPLE_HEADING if block[2] else SAMPLE_BODY)
+            if kind in (SAMPLE_TITLE, SAMPLE_HEADING):
+                lines.append(body if body.startswith(_HEADING_MARKS) else "■" + body)
+            elif kind in (SAMPLE_BULLET, SAMPLE_NUMBER):
+                lines.append(body if _BULLET_RE.match(body) else "・" + body)
+            else:
+                lines.append(body)
+        return "\n".join(lines)
+
+def load_weekly_style():
+    """週報に使う書き方の手本(WeeklyStyle)。見本を使わない(オフ・見本なし)・読めないときは None。"""
+    store = load_weekly_samples()
+    if not store["enabled"] or not store["files"]:
+        return None
+    try:
+        return WeeklyStyle.from_store(store)
+    except WeeklySampleError as exc:
+        current_app.logger.warning("週報の見本（Word）を使えません（テキストの見本で作ります）: %s", exc)
+    except Exception:
+        current_app.logger.warning("週報の見本（Word）を読めません（テキストの見本で作ります）。", exc_info=True)
+    return None
+
+def _name_written(text, name):
+    """文章の最初の数行(MIMIC_NAME_LINES)に氏名(姓だけでもよい)が書かれているか。"""
+    lines = [line for line in (text or "").splitlines() if line.strip()][:MIMIC_NAME_LINES]
+    compact = re.sub(r"[\s　]+", "", "".join(lines))
+    full = re.sub(r"[\s　]+", "", name or "")
+    family = re.split(r"[\s　]+", (name or "").strip())[0]
+    return bool(full) and (full in compact or (len(family) >= 2 and family in compact))
+
+# ---- 見本を土台にした Word の作成 ----
+def _learn_restarts(doc):
+    """自動の番号の書式ごとに、「その書式の段落の間に入ると、番号を1から振り直す」書式の記号を見本から読み取る。
+
+    見本の中で、同じ書式の続く2つの段落の番号の並び(numId)が違えば振り直し、同じなら続き。その間にあった段落の記号を
+    集め、「振り直しの間にだけ出てきた記号」を振り直しの合図とする(表は「表」)。戻り値: {記号: 合図の記号の集合}。
+    """
+    sequence = []
+    for block in doc.blocks:
+        if block["type"] == "p":
+            cls = block["cls"]
+            numbered = cls.sig.num is not None and cls.sig.num[0] == "number"
+            sequence.append((cls.tag, block["num_id"] if numbered else None))
+        elif block["type"] == "table":
+            sequence.append(("表", None))
+    breakers, keepers, last = {}, {}, {}
+    for index, (tag, num_id) in enumerate(sequence):
+        if num_id is None:
+            continue
+        if tag in last:
+            before, before_num = last[tag]
+            between = {t for t, _n in sequence[before + 1:index] if t != tag}
+            (keepers if before_num == num_id else breakers).setdefault(tag, set()).update(between)
+        last[tag] = (index, num_id)
+    return {tag: found - keepers.get(tag, set()) for tag, found in breakers.items() if found - keepers.get(tag, set())}
+
+class _MimicWriter:
+    """書式の元にする見本(Word)を土台にして、週報の Word を作る。"""
+
+    NOTE_COLOR = "6C757D"
+
+    def __init__(self, style):
+        self.style = style
+        self.base = base = SampleDoc(style.base_data)   # 土台(見本を読み直したもの。本文を入れ替える)
+        self.by_tag = {cls.tag: cls for cls in base.classes}
+        self.restart = _learn_restarts(base)
+        self.blank = next((b["el"] for b in base.blocks if b["type"] == "blank"), None)
+        self.next_num = max([int(key) for key in base.nums if (key or "").isdigit()] or [0])
+        self.next_pic = max([int(el.get("id")) for el in base.doc.element.iter(_WP_DOCPR)
+                             if (el.get("id") or "").isdigit()] or [0]) + 1000
+        self.body = body = base.doc.element.body
+        for child in list(body):
+            if child.tag != _W + "sectPr":
+                body.remove(child)     # 本文を空にする(ページの設定〔最後の w:sectPr〕は残す)
+        self.sect = body.find(_W + "sectPr")
+        self.start_part()
+
+    def start_part(self):
+        """週報の1人分(チーム全体・各人)の始まり: 自動の番号を1から振り直す。"""
+        self.num_by_list, self.num_by_tag = {}, {}
+        self.since = {tag: set() for tag in self.restart}
+
+    # -- 要素を作る --
+    def _el(self, name, **attrs):
+        el = self.body.makeelement(_W + name)
+        for key, value in attrs.items():
+            el.set(_W + key, str(value))
+        return el
+
+    def _append(self, el):
+        if self.sect is not None:
+            self.sect.addprevious(el)
+        else:
+            self.body.append(el)
+
+    def _run(self, text, rpr=None):
+        """文字の w:r(<br> は段落の中の改行、<tab> はタブ)。rpr は文字の書式(写して使う)。"""
+        run = self._el("r")
+        if rpr is not None:
+            run.append(copy.deepcopy(rpr))
+        for piece in _MIMIC_BREAK_RE.split(_xml_text(text)):
+            if not piece:
+                continue
+            lowered = piece.lower()
+            if piece == "\t" or lowered == "<tab>":
+                run.append(self._el("tab"))
+            elif lowered.startswith("<br"):
+                run.append(self._el("br"))
+            else:
+                t = self._el("t")
+                t.text = piece
+                t.set(_XML_SPACE, "preserve")
+                run.append(t)
+        return run
+
+    def _copy_para(self, source, text):
+        """source(見本の段落)を写して、文字だけを text に入れ替えた段落(段落の書式と、文字の書式はそのまま)。"""
+        rpr = _main_rpr(source)
+        p = copy.deepcopy(source)
+        for child in list(p):
+            if child.tag != _W + "pPr":
+                p.remove(child)
+        _clean_clone(p)
+        if text:
+            p.append(self._run(text, rpr))
+        return p
+
+    def _plain(self, text, bold=False, note=False):
+        """見本の書式を使わない段落(文書の既定のスタイル)。note は小さい灰色の斜体(注記)。"""
+        rpr = None
+        if bold or note:
+            rpr = self._el("rPr")
+            if bold:
+                rpr.append(self._el("b"))
+            if note:
+                rpr.append(self._el("i"))
+                rpr.append(self._el("color", val=self.NOTE_COLOR))
+                rpr.append(self._el("sz", val=18))
+        p = self._el("p")
+        p.append(self._run(text, rpr))
+        return p
+
+    # -- 自動の番号 --
+    def _new_num(self, num_id, from_level):
+        """num_id と同じ定義で、from_level 以下の段を最初の番号から振り直す新しい番号の並び(numId)を作る。"""
+        abstract, original = self.base.nums.get(num_id, (None, None))
+        if original is None or self.base.numbering is None:
+            return num_id
+        self.next_num += 1
+        new = copy.deepcopy(original)
+        for attr in list(new.attrib):
+            del new.attrib[attr]    # 並びごとに1つだけの印(durableId など)を写さない
+        new.set(_W + "numId", str(self.next_num))
+        overrides = {_to_level(o.get(_W + "ilvl")): o for o in new.findall(_W + "lvlOverride")}
+        levels = self.base.abstracts.get(abstract) or {}
+        for level in range(from_level, 9):
+            start = self._el("startOverride", val=(levels.get(level) or {}).get("start") or 1)
+            override = overrides.get(level)
+            if override is None:
+                override = self._el("lvlOverride", ilvl=level)
+                new.append(override)
+            for old in override.findall(_W + "startOverride"):
+                override.remove(old)
+            override.insert(0, start)
+        nums = self.base.numbering.findall(_W + "num")
+        nums[-1].addnext(new)
+        self.base.nums[str(self.next_num)] = (abstract, new)
+        return str(self.next_num)
+
+    def _number(self, cls, p):
+        """写した段落 p の自動の番号を、この週報の中での並びにする(人ごと・見本と同じところで1から)。"""
+        if cls.num_id is None or cls.sig.num is None or cls.sig.num[0] != "number":
+            return
+        if self.since.get(cls.tag, set()) & self.restart.get(cls.tag, set()):
+            self.num_by_tag[cls.tag] = self._new_num(cls.num_id, cls.ilvl)
+        if cls.tag in self.num_by_tag:
+            target = self.num_by_tag[cls.tag]
+        else:
+            if cls.num_id not in self.num_by_list:
+                self.num_by_list[cls.num_id] = self._new_num(cls.num_id, 0)
+            target = self.num_by_list[cls.num_id]
+        ppr = p.find(_W + "pPr")
+        if ppr is None:
+            ppr = self._el("pPr")
+            p.insert(0, ppr)
+        numpr = ppr.find(_W + "numPr")
+        if numpr is None:
+            # スタイルで番号を付けている段落: 段落に番号の指定を足す(w:pPr の中の決まった位置に入れる)
+            numpr = self._el("numPr")
+            before = [c for c in ppr if c.tag in tuple(_W + n for n in (
+                "pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr", "widowControl"))]
+            if before:
+                before[-1].addnext(numpr)
+            else:
+                ppr.insert(0, numpr)
+        for child in list(numpr):
+            if child.tag in (_W + "ilvl", _W + "numId"):
+                numpr.remove(child)
+        numpr.insert(0, self._el("ilvl", val=cls.ilvl))
+        numpr.insert(1, self._el("numId", val=target))
+
+    def _emitted(self, tag):
+        """tag の段落・表を書いた: 番号の振り直しの合図を覚える。"""
+        for other, seen in self.since.items():
+            if other == tag:
+                seen.clear()
+            else:
+                seen.add(tag)
+
+    # -- 本文を足す --
+    def add_text(self, text):
+        """文章(記号付き・記号なし)を、見本の書式の段落・表にして足す。"""
+        for block in self.style.parse(text):
+            kind = block[0]
+            own = self.by_tag.get(block[1].tag) if kind == "p" else None
+            if kind == "p" and own is not None:
+                p = self._copy_para(own.proto, block[2])
+                self._number(own, p)
+                self._append(p)
+                self._emitted(own.tag)
+            elif kind == "p":
+                self._append(self._plain(block[2]))
+            elif kind == "plain":
+                self._append(self._plain(block[1], bold=block[2]))
+            elif kind == "blank":
+                self._append(self._copy_para(self.blank, "") if self.blank is not None else self._el("p"))
+            elif kind == "figure":
+                figure = _clean_clone(copy.deepcopy(self.base.figures[block[1]]))
+                for doc_pr in figure.iter(_WP_DOCPR):
+                    self.next_pic += 1
+                    doc_pr.set("id", str(self.next_pic))
+                self._append(figure)
+            elif kind == "table":
+                self._append(self._table(block[1], block[2]))
+                self._emitted("表")
+
+    def add_note(self, text):
+        """小さい灰色の注記(「AI未整形」など)。"""
+        self._append(self._plain("※" + text, note=True))
+
+    def add_name(self, name):
+        """個人の週報の最初に氏名の行を足す(題名の書式。無ければ見出し・太字)。"""
+        cls = self.style.kind_class(SAMPLE_TITLE)
+        own = self.by_tag.get(cls.tag) if cls is not None and cls.kind in (SAMPLE_TITLE, SAMPLE_HEADING) else None
+        if own is None or own.auto_mark:
+            self._append(self._plain(name, bold=True))
+        else:
+            self._append(self._copy_para(own.proto, name))
+            self._emitted(own.tag)
+
+    def page_break(self):
+        p, run = self._el("p"), self._el("r")
+        run.append(self._el("br", type="page"))
+        p.append(run)
+        self._append(p)
+
+    # -- 表 --
+    def _fill_cell(self, tc, text):
+        """セルの文字を入れ替える(<br> で区切った行ごとに、見本のセルの同じ位置の段落を写す)。"""
+        sources = tc.findall(_W + "p")
+        lines = re.split(r"<br\s*/?>", text or "", flags=re.IGNORECASE) or [""]
+        new = []
+        for index, line in enumerate(lines):
+            if sources:
+                new.append(self._copy_para(sources[min(index, len(sources) - 1)], line.strip()))
+            else:
+                p = self._el("p")
+                if line.strip():
+                    p.append(self._run(line.strip()))
+                new.append(p)
+        for child in list(tc):
+            if child.tag in (_W + "p", _W + "tbl"):
+                tc.remove(child)
+        for p in new:
+            tc.append(p)
+
+    def _table(self, number, rows):
+        """表 rows を、見本の表(number 番目。無ければ最初の表)の書式で作る。見本に表が無ければ罫線だけの表。"""
+        tables = self.base.tables
+        if not tables:
+            return self.grid_table(rows)
+        tbl = _clean_clone(copy.deepcopy(tables[number if number < len(tables) else 0]))
+        sources = tbl.findall(_W + "tr")
+        if not sources:
+            return self.grid_table(rows)
+        # 見本の行の選び方: 1列目の文字が同じ見本の行(項目名の行。見本に1つだけのもの)があればその行、
+        # ほかの行は、項目名の行でない見本の行を上から順に(足りなければ最後の行をくり返す)
+        firsts = [(_table_rows_first(tr)) for tr in sources]
+        labels = {text: i for i, text in enumerate(firsts) if text and firsts.count(text) == 1}
+        claimed = {labels[row[0].strip()] for row in rows if row and row[0].strip() in labels}
+        free = [i for i in range(len(sources)) if i not in claimed] or list(range(len(sources)))
+        used, new_rows = 0, []
+        for row in rows:
+            first = row[0].strip() if row else ""
+            if first in labels:
+                source = sources[labels[first]]
+            else:
+                source = sources[free[min(used, len(free) - 1)]]
+                used += 1
+            tr = copy.deepcopy(source)
+            cells = tr.findall(_W + "tc")
+            texts = list(row)
+            if cells and len(texts) > len(cells):
+                texts = texts[:len(cells) - 1] + ["<br>".join(t for t in texts[len(cells) - 1:] if t)]
+            for index, tc in enumerate(cells):
+                self._fill_cell(tc, texts[index] if index < len(texts) else "")
+            new_rows.append(tr)
+        for tr in sources:
+            tbl.remove(tr)
+        for tr in new_rows:
+            tbl.append(tr)
+        return tbl
+
+    def grid_table(self, rows, header=False):
+        """罫線だけの表(見本に表が無いとき・メンバー別の集計表)。header なら1行目を太字にする。"""
+        columns = max((len(row) for row in rows), default=1) or 1
+        tbl, props = self._el("tbl"), self._el("tblPr")
+        props.append(self._el("tblW", w=0, type="auto"))
+        borders = self._el("tblBorders")
+        for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
+            borders.append(self._el(side, val="single", sz=4, space=0, color="auto"))
+        props.append(borders)
+        tbl.append(props)
+        grid = self._el("tblGrid")
+        width = 9000 // columns
+        for _ in range(columns):
+            grid.append(self._el("gridCol", w=width))
+        tbl.append(grid)
+        bold = self._el("rPr")
+        bold.append(self._el("b"))
+        for index, row in enumerate(rows):
+            tr = self._el("tr")
+            for column in range(columns):
+                tc, tc_props = self._el("tc"), self._el("tcPr")
+                tc_props.append(self._el("tcW", w=width, type="dxa"))
+                tc.append(tc_props)
+                p = self._el("p")
+                value = row[column] if column < len(row) else ""
+                if value:
+                    p.append(self._run(str(value), bold if header and index == 0 else None))
+                tc.append(p)
+                tr.append(tc)
+            tbl.append(tr)
+        return tbl
+
+    def save(self, title, author, created_at):
+        _set_document_properties(self.base.doc, title, author, created_at)
+        bio = BytesIO()
+        self.base.doc.save(bio)
+        return bio.getvalue()
+
+def _table_rows_first(tr):
+    """表の行の1列目の文字(前後の空白を除く)。"""
+    tc = tr.find(_W + "tc")
+    if tc is None:
+        return ""
+    return "\n".join(_para_text(p) for p in tc.findall(_W + "p")).strip()
+
+def build_mimic_docx(style, material, written, created_at, app_name, member_table):
+    """見本(Word)を土台にした週報の .docx を作ってバイト列で返す。"""
+    period = period_label(material["start"], material["end"])
+    writer = _MimicWriter(style)
+    team = written["team"]
+    if team["note"]:
+        writer.add_note(team["note"])
+    writer.add_text(team["text"])
+    if member_table:
+        writer.add_text("■メンバー別の集計（システム集計）")
+        writer._append(writer.grid_table([TABLE_HEADERS] + _member_table_rows(material["team"]["rows"]), header=True))
+        writer.add_note(_team_total_line(material["team"]))
+    for person in written["persons"]:
+        writer.page_break()
+        writer.start_part()
+        if not _name_written(person["text"], person["name"]):
+            writer.add_name(_xml_text(person["name"]))
+        if person["note"]:
+            writer.add_note(person["note"])
+        writer.add_text(person["text"])
+    return writer.save("週報 {}".format(period), _xml_text(app_name), created_at)
+
+# ---- 「見本（Word）」のタブ ----
+def weekly_samples_context():
+    """「見本（Word）」のタブの表示に使う値。"""
+    store = load_weekly_samples()
+    style = style_error = None
+    if store["files"]:
+        try:
+            style = WeeklyStyle.from_store(store)
+        except WeeklySampleError as exc:
+            style_error = str(exc)
+        except Exception:
+            current_app.logger.warning("週報の見本（Word）を読めません。", exc_info=True)
+            style_error = "見本を読み取れませんでした。"
+    classes = []
+    if style is not None:
+        classes = [{"tag": cls.tag, "description": cls.describe(), "count": len(cls.texts),
+                    "example": _shorten(cls.texts[0], SAMPLE_EXAMPLE_MAX)} for cls in style.base.classes]
+    targets = len(target_users(load_weekly_settings()))
+    return {
+        "store": store,
+        "load_error": weekly_samples_load_error(),
+        "style": style,
+        "style_error": style_error,
+        "classes": classes,
+        "sent_ids": set(style.sent_ids) if style is not None else set(),
+        "max_files": WEEKLY_SAMPLE_MAX_FILES,
+        "max_mb": WEEKLY_SAMPLE_MAX_BYTES // 1000000,
+        "upload_mb": WEEKLY_SAMPLE_UPLOAD_MAX_BYTES // 1000000,
+        "budget_min": SAMPLE_BUDGET_MIN,
+        "budget_max": SAMPLE_BUDGET_MAX,
+        "calls": targets + 1,    # 週報1回の AI の呼び出しの数の上限(対象者ごと＋チーム全体)
+    }
+
+def weekly_style_status():
+    """週報の画面に出す、書き方の手本の状況 {"count": 見本の数, "enabled": 使うか, "active": 見本を使って作るか}。"""
+    store = load_weekly_samples()
+    return {"count": len(store["files"]), "enabled": store["enabled"],
+            "active": bool(store["enabled"] and store["files"])}
+
+@weekly_bp.route("/samples", endpoint="samples")
+def weekly_samples():
+    return render_template("weekly/samples.html", sm=weekly_samples_context(), **ai_context())
+
+def _samples_unreadable():
+    """一覧のファイルを読み込めないときは、その旨を案内して True(上書きして、入れてある見本の一覧を消さない)。"""
+    error = weekly_samples_load_error()
+    if error:
+        flash("見本の一覧を読み込めないため、変更できません。{}".format(error), "danger")
+    return bool(error)
+
+@weekly_bp.route("/samples/settings", methods=["POST"], endpoint="save_sample_settings")
+def weekly_save_sample_settings():
+    back = url_for("weekly.samples")
+    budget = to_int(request.form.get("budget"))
+    if not valid_int(budget, SAMPLE_BUDGET_MIN, SAMPLE_BUDGET_MAX):
+        return flash_redirect("AI に送る見本の量は、{:,}〜{:,} 文字で入力してください。保存していません。".format(
+            SAMPLE_BUDGET_MIN, SAMPLE_BUDGET_MAX), "danger", back)
+    lock_for_write()
+    if _samples_unreadable():
+        return redirect(back)
+    store = load_weekly_samples()
+    store["enabled"] = request.form.get("enabled") == "1"
+    store["budget"] = budget
+    save_weekly_samples(store)
+    return flash_redirect("見本（Word）の設定を保存しました。", "success", back)
+
+@weekly_bp.route("/samples/upload", methods=["POST"], endpoint="upload_samples")
+def weekly_upload_samples():
+    """見本の Word(.docx)を入れる(複数まとめて。読めないファイルは入れずに理由を出す)。"""
+    back = url_for("weekly.samples")
+    try:
+        uploads = [(u.filename, u.read(WEEKLY_SAMPLE_MAX_BYTES + 1))
+                   for u in request.files.getlist("files") if u and u.filename]
+    except RequestEntityTooLarge:
+        return flash_redirect("1回にアップロードできるのは合計 {}MB までです。分けてアップロードしてください。".format(
+            WEEKLY_SAMPLE_UPLOAD_MAX_BYTES // 1000000), "danger", back)
+    if not uploads:
+        return flash_redirect("アップロードする Word のファイル（.docx）を選んでください。", "warning", back)
+    lock_for_write()
+    if _samples_unreadable():
+        return redirect(back)
+    store = load_weekly_samples()
+    known = {f["sha"] for f in store["files"] if f["sha"]}
+    added, problems = [], []
+    for filename, data in uploads:
+        name = " ".join(CONTROL_CHARS.sub("", os.path.basename(str(filename).replace("\\", "/"))).split())
+        name = name[:WEEKLY_SAMPLE_NAME_MAX] or "（名前なし）"
+        digest = hashlib.sha256(data).hexdigest()
+        if len(store["files"]) + len(added) >= WEEKLY_SAMPLE_MAX_FILES:
+            problems.append("「{}」: 見本は{}件までです（不要な見本を削除してから入れてください）。".format(
+                name, WEEKLY_SAMPLE_MAX_FILES))
+        elif not name.lower().endswith(".docx"):
+            problems.append("「{}」: Word の .docx 形式のファイルを選んでください（古い形式の .doc は、Word で「.docx」として"
+                            "保存し直してください）。".format(name))
+        elif len(data) > WEEKLY_SAMPLE_MAX_BYTES:
+            problems.append("「{}」: ファイルが大きすぎます（1つ {}MB まで）。".format(name, WEEKLY_SAMPLE_MAX_BYTES // 1000000))
+        elif digest in known:
+            problems.append("「{}」: 同じ内容の見本が既に入っています。".format(name))
+        else:
+            try:
+                info = inspect_weekly_sample(data)
+            except WeeklySampleError as exc:
+                problems.append("「{}」: {}".format(name, exc))
+                continue
+            except Exception:
+                current_app.logger.warning("週報の見本（Word）を読めません: %s", name, exc_info=True)
+                problems.append("「{}」: Word のファイルとして読めませんでした。".format(name))
+                continue
+            sample_id = secrets.token_hex(8)
+            os.makedirs(weekly_sample_dir(), exist_ok=True)
+            write_file_atomic(_weekly_sample_path(sample_id), data, ".sample_")
+            known.add(digest)
+            added.append(dict(info, id=sample_id, name=name, size=len(data), sha=digest,
+                              uploaded_at=datetime.now().strftime("%Y/%m/%d %H:%M"),
+                              uploaded_by=current_user.display_name))
+    if added:
+        had_base = bool(store["files"])
+        store["files"].extend(added)
+        if not had_base:
+            store["base"] = added[-1]["id"]   # 最初に入れたときは、最後のファイルを書式の元にする
+        save_weekly_samples(store)
+        current_app.logger.info("週報の見本（Word）を %d件入れました（%s）", len(added), current_user.username)
+        flash("見本を{}件入れました（{}）。".format(len(added), "、".join(f["name"] for f in added)), "success")
+    for message in problems:
+        flash(message, "danger")
+    return redirect(back)
+
+def _sample_or_redirect(sample_id):
+    """操作する見本の行(一覧に無ければ None)。"""
+    store = load_weekly_samples()
+    return store, next((f for f in store["files"] if f["id"] == sample_id), None)
+
+@weekly_bp.route("/samples/<sample_id>/base", methods=["POST"], endpoint="set_sample_base")
+def weekly_set_sample_base(sample_id):
+    back = url_for("weekly.samples")
+    lock_for_write()
+    if _samples_unreadable():
+        return redirect(back)
+    store, row = _sample_or_redirect(sample_id)
+    if row is None:
+        return flash_redirect("その見本は既に削除されています。", "info", back)
+    store["base"] = row["id"]
+    save_weekly_samples(store)
+    return flash_redirect("「{}」を書式の元にしました。".format(row["name"]), "success", back)
+
+@weekly_bp.route("/samples/<sample_id>/delete", methods=["POST"], endpoint="delete_sample")
+def weekly_delete_sample(sample_id):
+    back = url_for("weekly.samples")
+    lock_for_write()
+    if _samples_unreadable():
+        return redirect(back)
+    store, row = _sample_or_redirect(sample_id)
+    if row is None:
+        return flash_redirect("その見本は既に削除されています。", "info", back)
+    store["files"] = [f for f in store["files"] if f["id"] != row["id"]]
+    save_weekly_samples(store)
+    try:
+        os.remove(_weekly_sample_path(row["id"]))
+    except OSError:
+        pass   # 一覧からは除いた(ファイルが残っても使わない)
+    current_app.logger.info("週報の見本（Word）を削除しました: %s（%s）", row["name"], current_user.username)
+    return flash_redirect("見本「{}」を削除しました。".format(row["name"]), "info", back)
+
+@weekly_bp.route("/samples/<sample_id>/download", endpoint="download_sample")
+def weekly_download_sample(sample_id):
+    _store, row = _sample_or_redirect(sample_id)
+    if row is None:
+        abort(404)
+    try:
+        data = read_weekly_sample(row["id"])
+    except OSError:
+        abort(404)
+    name = row["name"] if row["name"].lower().endswith(".docx") else row["name"] + ".docx"
+    disposition = "attachment; filename=\"weekly_sample.docx\"; filename*=UTF-8''{}".format(quote(name, safe=""))
+    return Response(data, mimetype=DOCX_MIMETYPE, headers={"Content-Disposition": disposition})
 
 # #### 7. 期限超過通知(毎朝のメール) ###############################################################
 # マネージャーのみ。営業日(土日・祝日以外)の毎朝、指定の時刻に「期限を過ぎた未完了タスク」の一覧を
@@ -19053,6 +20737,9 @@ def limit_streamed_body():
     if request.endpoint == "admin.import_shifts":
         # 勤務表の Excel の取り込み(16-4)は、年間分などの大きなファイルも受け付ける(フォームを読む前に上限を変える)
         request.max_content_length = SHIFT_IMPORT_MAX_BYTES
+    elif request.endpoint == "weekly.upload_samples":
+        # 週報の見本(Word)のアップロード(6-9)は、複数のファイルをまとめて受け付ける
+        request.max_content_length = WEEKLY_SAMPLE_UPLOAD_MAX_BYTES
     if "wsgi.input_terminated" not in environ or \
             str(environ.get("HTTP_TRANSFER_ENCODING", "")).strip().lower() != "chunked":
         return None
@@ -19062,6 +20749,8 @@ def limit_streamed_body():
         limit = MAIL_DRAFT_MAX_BYTES  # メールから下書き(15-5)は添付ファイルを含むメールを受け付ける
     elif request.endpoint == "admin.import_shifts":
         limit = SHIFT_IMPORT_MAX_BYTES
+    elif request.endpoint == "weekly.upload_samples":
+        limit = WEEKLY_SAMPLE_UPLOAD_MAX_BYTES
     if not limit:
         return None
     stream = environ["wsgi.input"]

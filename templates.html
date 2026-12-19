@@ -351,7 +351,7 @@
 {# 定期メールの機能の画面の上のタブ(送信の画面〔index〕と設定の画面〔settings〕)。feature は weekly / overdue / reminder #}
 {% macro mail_tabs(feature, active) -%}
 <ul class="nav nav-tabs mb-3">
-  {%- for key, label, icon in (('index', '作成・送信' if feature == 'weekly' else '送信', 'bi-send'), ('settings', '設定', 'bi-gear')) %}
+  {%- for key, label, icon in (('index', '作成・送信' if feature == 'weekly' else '送信', 'bi-send'), ('settings', '設定', 'bi-gear')) + ((('samples', '見本（Word）', 'bi-file-earmark-word'),) if feature == 'weekly' else ()) %}
   <li class="nav-item"><a class="nav-link{{ ' active' if key == active }}"{{ ' aria-current="page"'|safe if key == active }} href="{{ url_for(feature ~ '.' ~ key) }}"><i class="bi {{ icon }}"></i> {{ label }}</a></li>
   {%- endfor %}
 </ul>
@@ -1004,6 +1004,12 @@
           </td>
           {% elif key == 'skills' %}
           <td class="small">{{ task.skill_req_labels or '―' }}</td>
+          {% elif key == 'report' %}
+          {# 週報(app.py の TaskReport): チーム週報の対象かどうかと、週報に書く案件名。並び替えは対象が先 #}
+          <td class="small" data-sort="{{ 0 if task.in_team_report else 1 }}">
+            {%- if task.in_team_report %}<span class="badge bg-primary">チーム週報</span>{% else %}<span class="text-muted">―</span>{% endif %}
+            {%- if task.report_name %}<br>{{ task.report_name|truncate(30, true) }}{% endif -%}
+          </td>
           {% elif key == 'outcome_estimate' %}
           <td class="small">
             {%- if task.outcome_quant_estimate_label %}{{ task.outcome_quant_estimate_label }}{% endif -%}
@@ -1085,6 +1091,14 @@
 
       <dt class="col-sm-3 text-muted">規模（負荷目安）</dt>
       <dd class="col-sm-9">{% if task.scale_label %}{{ task.scale_label }}{% else %}―{% endif %}</dd>
+      {%- if feature_enabled('weekly') %}
+
+      <dt class="col-sm-3 text-muted">週報</dt>
+      <dd class="col-sm-9">
+        {%- if task.in_team_report %}<span class="badge bg-primary">チーム週報の対象</span>{% else %}<span class="badge bg-light text-dark border">チーム週報の対象外</span>{% endif %}
+        {%- if task.report_name %} <span class="ms-1">案件名: {{ task.report_name }}</span>{% endif -%}
+      </dd>
+      {%- endif %}
       {%- if feature_enabled('skills') %}
 
       <dt class="col-sm-3 text-muted">必要スキル</dt>
@@ -1375,6 +1389,29 @@
         <label class="form-label" for="task-title">タイトル <span class="text-danger">*</span></label>
         <input type="text" name="title" id="task-title" class="form-control" required value="{{ val('title') }}">
       </div>
+      {%- if feature_enabled('weekly') %}
+
+      {# 週報用の項目(app.py の TaskReport・read_task_report)。変えられるのはマネージャーだけ。週報を使う環境だけ #}
+      {% if can_plan and form is not none %}{% set report_on = form.get('in_team_report') == '1' %}
+      {% else %}{% set report_on = task.in_team_report if task else false %}{% endif %}
+      <div class="row">
+        <div class="col-md-8 mb-3">
+          <label class="form-label" for="task-report-name">週報に書く案件名（別名）{% if not can_plan %} <span class="text-muted small">（マネージャーのみ）</span>{% endif %}</label>
+          <input type="text" name="report_name" id="task-report-name" class="form-control" maxlength="{{ report_name_max }}" placeholder="空のときはタイトルを使います"
+                 value="{% if form and can_plan %}{{ form.get('report_name', '') }}{% elif task %}{{ task.report_name }}{% endif %}" {% if not can_plan %}disabled{% endif %}>
+          <div class="form-text">週報では、ここに書いた名前を案件名に使います（空のときはタイトル）。</div>
+        </div>
+        <div class="col-md-4 mb-3">
+          <div class="form-label">チーム週報{% if not can_plan %} <span class="text-muted small">（マネージャーのみ）</span>{% endif %}</div>
+          <div class="form-check">
+            <input class="form-check-input" type="checkbox" name="in_team_report" value="1" id="task-in-team-report" {% if report_on %}checked{% endif %} {% if not can_plan %}disabled{% endif %}>
+            <label class="form-check-label" for="task-in-team-report">チーム週報の対象にする</label>
+          </div>
+          <div class="form-text">チェックしたタスクだけを、チーム全体の週報に書きます（個人の週報は、担当のすべてのタスク）。</div>
+        </div>
+      </div>
+      {% if can_plan %}<input type="hidden" name="report_fields" value="1">{% endif %}
+      {%- endif %}
 
       <div class="mb-3">
         <label class="form-label" for="task-description">内容・詳細</label>
@@ -4783,6 +4820,18 @@
       <dd class="col-sm-9">
         {{ selected_count }}名{% if selected_users %}（{% for u in selected_users %}{{ u.display_name }}{% if not loop.last %}、{% endif %}{% endfor %}）{% endif %}
       </dd>
+      <dt class="col-sm-3">チーム全体に書くタスク</dt>
+      <dd class="col-sm-9">
+        「チーム週報の対象」のタスクだけ（未完了 {{ team_task_count }}件。タスクの編集の画面で選びます。個人のページは、担当のすべてのタスク）
+        {% if selected_count and team_task_count == 0 %}<div class="text-danger"><i class="bi bi-exclamation-triangle"></i> 対象の未完了のタスクがありません。</div>{% endif %}
+      </dd>
+      <dt class="col-sm-3">書き方</dt>
+      <dd class="col-sm-9">
+        {% if samples.active %}過去の週報（Word）の見本 {{ samples.count }}件の書き方を真似る
+        {% elif samples.count %}テキストの見本（Word の見本 {{ samples.count }}件は使わない設定）
+        {% else %}テキストの見本{% endif %}
+        <a href="{{ url_for('weekly.samples') }}" class="ms-1"><i class="bi bi-file-earmark-word"></i> 見本（Word）</a>
+      </dd>
       <dt class="col-sm-3">ファイル名</dt>
       <dd class="col-sm-9"><code>{{ preview.filename }}</code></dd>
       <dt class="col-sm-3">メール件名</dt>
@@ -4877,6 +4926,14 @@
   <div class="card shadow-sm mb-4">
     <div class="card-header bg-white fw-bold"><i class="bi bi-pencil-square"></i> 文章の見本と注意点</div>
     <div class="card-body">
+      {% if wk.samples.active %}
+      <div class="alert alert-info small py-2">
+        <i class="bi bi-file-earmark-word"></i> 今は、過去の週報（Word）の見本 {{ wk.samples.count }}件の書き方で作ります（<a href="{{ url_for('weekly.samples') }}">「見本（Word）」のタブ</a>）。
+        このとき、下の「チーム全体の見本」「個人の見本」は使いません（「書く際の注意点」は補足として使います）。
+      </div>
+      {% else %}
+      <p class="small mb-2"><i class="bi bi-file-earmark-word"></i> 過去の週報の Word を入れて、その書き方（章立て・分量・書式・言い回し）を真似ることもできます → <a href="{{ url_for('weekly.samples') }}">「見本（Word）」のタブ</a></p>
+      {% endif %}
       <p class="small text-muted">AIはこの見本の形に合わせて書きます（見出しは「■」、箇条書きは「・」で始めます）。</p>
       <div class="row g-3">
         <div class="col-lg-6">
@@ -4890,6 +4947,15 @@
         <div class="col-12">
           <label class="form-label small fw-bold" for="weekly-guidelines">書く際の注意点</label>
           <textarea name="guidelines" id="weekly-guidelines" rows="5" class="form-control form-control-sm">{{ wk.settings.guidelines }}</textarea>
+        </div>
+        <div class="col-12">
+          {# チーム全体の文章の後に付ける、システム集計の表(app.py の member_table) #}
+          <input type="hidden" name="member_table_shown" value="1">
+          <div class="form-check">
+            <input class="form-check-input" type="checkbox" name="member_table" value="1" id="weekly-member-table"
+                   {% if wk.settings.member_table %}checked{% endif %}>
+            <label class="form-check-label small" for="weekly-member-table">チーム全体の文章の後に「メンバー別の集計」の表（システム集計）を付ける</label>
+          </div>
         </div>
       </div>
       <div class="small mt-2">
@@ -4947,6 +5013,163 @@
 
 {% block scripts %}
 <script src="{{ url_for('static', filename='js/weekly-settings.js') }}"></script>
+{% endblock %}
+{#=== weekly/samples.html ===#}
+{# 週報の「見本（Word）」のタブ(/weekly/samples。app.py の 6-9)。sm は weekly_samples_context の値 #}
+{% extends "base.html" %}
+{% from "_macros.html" import mail_tabs %}
+{% block title %}週報の見本（Word） &middot; {{ app_name }}{% endblock %}
+
+{% block content %}
+<h1 class="h3 mb-3"><i class="bi bi-file-earmark-text"></i> 週報</h1>
+{{ mail_tabs('weekly', 'samples') }}{% if sm.load_error %}
+<div class="alert alert-danger small">
+  <i class="bi bi-x-octagon"></i> <strong>見本の一覧を読み込めません。</strong> {{ sm.load_error }}<br>
+  直すまで、見本を使わずに（テキストの見本で）週報を作ります。
+</div>{% endif %}
+
+<div class="card shadow-sm mb-4">
+  <div class="card-header bg-white fw-bold"><i class="bi bi-file-earmark-word"></i> 過去の週報（Word）の書き方を真似る</div>
+  <div class="card-body">
+    <p class="small text-muted">
+      過去の週報の Word（.docx）を入れておくと、週報をその書き方に合わせて作ります。章立て・分量・言い回しは AI が見本から真似て書き、
+      文字の大きさ・フォント・見出しや箇条書きの書式・表・ページの設定は「書式の元」の Word をそのまま使います。
+      チーム全体・個人のどちらにも同じ見本を使います（このとき、「設定」のタブの「チーム全体の見本」「個人の見本」は使いません）。
+    </p>
+    <form method="post" action="{{ url_for('weekly.save_sample_settings') }}" class="row g-3 align-items-end">
+      <div class="col-md-5">
+        <div class="form-check form-switch">
+          <input class="form-check-input" type="checkbox" role="switch" id="sample-enabled" name="enabled" value="1"
+                 {% if sm.store.enabled %}checked{% endif %}>
+          <label class="form-check-label fw-bold" for="sample-enabled">見本（Word）の書き方で週報を作る</label>
+        </div>
+      </div>
+      <div class="col-sm-8 col-md-4">
+        <label class="form-label small mb-1" for="sample-budget">AI の1回の呼び出しで送る見本の量（文字数）</label>
+        <input type="number" name="budget" id="sample-budget" class="form-control form-control-sm" required
+               min="{{ sm.budget_min }}" max="{{ sm.budget_max }}" step="1000" value="{{ sm.store.budget }}">
+      </div>
+      <div class="col-sm-4 col-md-3 text-end">
+        <button class="btn btn-sm btn-primary"><i class="bi bi-save"></i> 保存</button>
+      </div>
+    </form>
+    <div class="form-text mt-2">
+      見本は、書式の元の見本 → 新しく入れた順に、この量に収まる分だけ AI に送ります（多いほど書き方が安定しますが、AI に送る量が増えます）。
+      週報1回の AI の呼び出しは、対象者ごとに1回とチーム全体の1回（今の対象者なら最大 {{ sm.calls }}回）で、そのたびに見本を送ります。
+    </div>
+    <div class="small mt-2">
+      {% if not sm.store.files %}<span class="text-muted">見本がまだありません（今は「設定」のタブのテキストの見本で作ります）。</span>
+      {% elif not sm.store.enabled %}<span class="text-muted">見本は使っていません（今は「設定」のタブのテキストの見本で作ります）。</span>
+      {% elif sm.style %}<span class="text-success"><i class="bi bi-check-circle"></i> 見本 {{ sm.style.total }}件の書き方で作ります</span>（書式の元: {{ sm.style.base_name }}。AI に送る見本 {{ sm.style.samples|length }}件・約 {{ '{:,}'.format(sm.style.chars) }} 文字）。
+      {% else %}<span class="text-danger"><i class="bi bi-exclamation-triangle"></i> 見本を読めないため、テキストの見本で作ります（{{ sm.style_error }}）。</span>{% endif %}
+    </div>
+    {% if ai_enabled %}
+    <div class="small text-muted mt-1"><i class="bi bi-stars"></i> 見本の文章は、週報を作るたびに AI の接続先に送られます（{{ ai_status }}）。</div>
+    {% else %}
+    <div class="small text-warning-emphasis mt-1"><i class="bi bi-exclamation-triangle"></i> AIが未設定のため、文章はルールベースで作ります（Word の書式だけ見本に合わせます）。</div>
+    {% endif %}
+  </div>
+</div>
+
+<div class="card shadow-sm mb-4" id="sample-files">
+  <div class="card-header bg-white fw-bold">
+    <i class="bi bi-files"></i> 見本のファイル
+    <span class="badge bg-primary">{{ sm.store.files|length }}</span>
+    <span class="small text-muted fw-normal">/ {{ sm.max_files }}件まで</span>
+  </div>
+  <div class="card-body">
+    {% if sm.store.files %}
+    <div class="table-responsive">
+      <table class="table table-sm align-middle small">
+        <thead class="table-light">
+          <tr><th>ファイル名</th><th class="text-end">段落</th><th class="text-end">表</th><th class="text-end">文字数</th><th>入れた日時</th><th>入れた人</th><th>使い方</th><th></th></tr>
+        </thead>
+        <tbody>
+          {% for f in sm.store.files|reverse %}
+          <tr>
+            <td class="text-break"><a href="{{ url_for('weekly.download_sample', sample_id=f.id) }}">{{ f.name }}</a></td>
+            <td class="text-end">{{ f.paragraphs }}</td>
+            <td class="text-end">{{ f.tables }}</td>
+            <td class="text-end">{{ '{:,}'.format(f.chars) }}</td>
+            <td class="text-nowrap">{{ f.uploaded_at }}</td>
+            <td>{{ f.uploaded_by }}</td>
+            <td>
+              {% if sm.style and f.id == sm.style.base_id %}<span class="badge bg-primary">書式の元</span>{% endif %}
+              {% if f.id in sm.sent_ids %}<span class="badge bg-success">AI に送る</span>
+              {% elif sm.style %}<span class="badge bg-light text-dark border">AI に送らない（量を超える・読めない）</span>{% endif %}
+            </td>
+            <td class="text-nowrap text-end">
+              {% if not (sm.style and f.id == sm.style.base_id) %}
+              <form method="post" action="{{ url_for('weekly.set_sample_base', sample_id=f.id) }}" class="d-inline">
+                <button class="btn btn-sm btn-outline-secondary py-0">書式の元にする</button>
+              </form>
+              {% endif %}
+              <form method="post" action="{{ url_for('weekly.delete_sample', sample_id=f.id) }}" class="d-inline"
+                    onsubmit="return confirm('見本「{{ f.name|replace("'", "")|replace('"', '') }}」を削除します。よろしいですか？');">
+                <button class="btn btn-sm btn-outline-danger py-0"><i class="bi bi-trash"></i> 削除</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if sm.style and sm.style.unread %}
+    <div class="small text-danger mb-2"><i class="bi bi-exclamation-triangle"></i> 読めなかった見本: {% for name, reason in sm.style.unread %}{{ name }}（{{ reason }}）{% if not loop.last %}、{% endif %}{% endfor %}</div>
+    {% endif %}
+    {% else %}
+    <p class="text-muted small">見本がまだありません。過去の週報の Word（.docx）を入れてください。</p>
+    {% endif %}
+    <form method="post" action="{{ url_for('weekly.upload_samples') }}" enctype="multipart/form-data" class="row g-2 align-items-end">
+      <div class="col-md-8">
+        <label class="form-label small mb-1" for="sample-upload">Word のファイル（.docx。複数選べます）</label>
+        <input type="file" name="files" id="sample-upload" class="form-control form-control-sm" multiple required
+               accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
+      </div>
+      <div class="col-md-4">
+        <button class="btn btn-sm btn-primary"><i class="bi bi-upload"></i> アップロード</button>
+      </div>
+    </form>
+    <div class="form-text mt-2">
+      1つ {{ sm.max_mb }}MB まで・1回の合計 {{ sm.upload_mb }}MB まで。古い形式の .doc は、Word で「.docx」として保存し直してください。
+      本文の段落と表を読みます（図・テキストボックスの中の文字は読みません）。見本は、このサーバーの instance/weekly_samples に置きます（一覧と設定は instance/weekly_samples.json）。
+    </div>
+  </div>
+</div>
+
+{% if sm.style %}
+<div class="card shadow-sm mb-4">
+  <div class="card-header bg-white fw-bold"><i class="bi bi-search"></i> 見本の読み取り結果（書式の元: {{ sm.style.base_name }}）</div>
+  <div class="card-body">
+    <p class="small text-muted">
+      書式の元の見本から読み取った書式です。AI は、行の先頭にこの記号を付けて書き、Word にするときに、その記号の書式（見本の段落をそのまま写したもの）にします。
+      見出し・箇条書きの分け方が思ったものと違うときは、書式のそろった見本を「書式の元」にしてください。
+    </p>
+    <div class="table-responsive">
+      <table class="table table-sm small w-auto">
+        <thead class="table-light"><tr><th>記号</th><th>書式</th><th class="text-end">段落の数</th><th>例</th></tr></thead>
+        <tbody>
+          {% for c in sm.classes %}
+          <tr><td><code>[{{ c.tag }}]</code></td><td>{{ c.description }}</td><td class="text-end">{{ c.count }}</td><td class="text-break">{{ c.example }}</td></tr>
+          {% else %}
+          <tr><td colspan="4" class="text-muted">段落の書式がありません（表だけの文書）。</td></tr>
+          {% endfor %}
+          {% if sm.style.base.tables %}
+          <tr><td><code>[表1]</code>{% if sm.style.base.tables|length > 1 %}〜<code>[表{{ sm.style.base.tables|length }}]</code>{% endif %}</td><td>表（見本の表の書式をそのまま使う）</td><td class="text-end">{{ sm.style.base.tables|length }}</td><td></td></tr>
+          {% endif %}
+        </tbody>
+      </table>
+    </div>
+    <details>
+      <summary class="small">AI に渡す見本の文章を見る（{{ sm.style.samples|length }}件・約 {{ '{:,}'.format(sm.style.chars) }} 文字）</summary>
+      {% for name, text in sm.style.samples %}
+      <div class="small fw-bold mt-2">見本{{ loop.index }}: {{ name }}</div>
+      <pre class="small border rounded bg-light p-2 mb-0" style="max-height: 20rem; overflow: auto; white-space: pre-wrap;">{{ text }}</pre>
+      {% endfor %}
+    </details>
+  </div>
+</div>
+{% endif %}
 {% endblock %}
 {#=== overdue/index.html ===#}
 {# 期限超過通知の「送信」のタブ(/overdue/。app.py の 7-6)。「設定」のタブは overdue/settings.html #}
